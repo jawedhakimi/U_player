@@ -6,12 +6,26 @@ import AVKit
 import MediaPlayer
 
 // Short device-local trace. Never persist URLs, song names or request headers.
-@MainActor
+private let logQueue = DispatchQueue(label:"U_player.playbackLog",qos:.utility)
 private func tracePlayback(_ message: String) {
-    let path = URL.cachesDirectory.appending(path:"playback.log")
-    let prior = (try? String(contentsOf:path,encoding:.utf8)) ?? ""
-    let entry = "\(String(format:"%.3f",Date().timeIntervalSince1970)) \(message)\n"
-    try? (String(prior.suffix(12000)) + entry).write(to:path,atomically:true,encoding:.utf8)
+    let time = Date().timeIntervalSince1970
+    logQueue.async {
+        let path = URL.cachesDirectory.appending(path:"playback.log")
+        let prior = (try? String(contentsOf:path,encoding:.utf8)) ?? ""
+        let entry = "\(String(format:"%.3f",time)) \(message)\n"
+        try? (String(prior.suffix(12000)) + entry).write(to:path,atomically:true,encoding:.utf8)
+    }
+}
+
+// WKUserContentController retains its handlers. Don't keep the entire player
+// alive through a web view that it owns.
+@MainActor
+private final class PlaybackMessages:NSObject,WKScriptMessageHandler {
+    weak var owner:Browser?
+    init(_ owner:Browser) { self.owner = owner }
+    func userContentController(_ controller:WKUserContentController,didReceive message:WKScriptMessage) {
+        owner?.receivePlayback(message)
+    }
 }
 
 @main
@@ -22,7 +36,7 @@ struct PlayerApp: App {
 }
 
 @MainActor
-final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, MPNowPlayingSessionDelegate {
+final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlayingSessionDelegate {
     @Published var status = "Preparing filter…"
     struct Track: Decodable, Equatable {
         var title = "", artist = "", artwork = ""
@@ -55,9 +69,12 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         var url: URL { URL(string: "https://m.youtube.com/watch?v=" + id)! }
         var artwork: String { "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" }
     }
-    let catalog = WKWebView()
-    let scout = WKWebView()
-    let charts = WKWebView()
+    // These pages are only needed by Classic. A shared controller applies
+    // the same rules even if a page is created after compilation finishes.
+    private let classicConfig = WKWebViewConfiguration()
+    lazy var catalog = WKWebView(frame:.zero,configuration:classicConfig)
+    lazy var scout = WKWebView(frame:.zero,configuration:classicConfig)
+    lazy var charts = WKWebView(frame:.zero,configuration:classicConfig)
     private var pendingSeek: UUID?
     @Published var discovery = DiscoveryState()
     var discoveryTask: Task<Void,Never>?
@@ -176,7 +193,11 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     @Published private(set) var listening = (try? JSONDecoder().decode(ListeningHistory.self,from:UserDefaults.standard.data(forKey:"playHistory") ?? Data())) ?? ListeningHistory()
     @Published var autoplay = (UserDefaults.standard.object(forKey:"autoSuggest") as? Bool) ?? true {
         didSet {
-            if !autoplay { stopRadio() }
+            if !autoplay {
+                stopRadio()
+                stagingTask?.cancel()
+                stagingTask = nil
+            }
             UserDefaults.standard.set(autoplay,forKey:"autoSuggest")
             updateNowPlaying()
         }
@@ -184,6 +205,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     @Published var suggestions: [Song] = []
     private var recorded = false
     private var mixTask: Task<Void,Never>?
+    private var relatedTask: Task<Void,Never>?
     let musicRadio = MusicRadio()
     private var musicPicks:[Song] = []
     var musicMode:Bool { UserDefaults.standard.object(forKey:"useMusicSite") as? Bool ?? true }
@@ -218,13 +240,13 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func rankSongs() {
-        rebuildDiscovery()
         if musicMode {
             suggestions = Array(prioritized([]).prefix(12))
             updateNowPlaying()
             return
         }
-        if discovery.radio { updateNowPlaying(); return }
+        rebuildDiscovery()
+        if discovery.radio { return }
         guard let song = selected ?? recent.first else { suggestions=[]; return }
         let liked = (try? JSONDecoder().decode(Set<String>.self,from:UserDefaults.standard.data(forKey:"likedTracks") ?? Data())) ?? []
         let neighbors = Set(library.lists.filter { $0.songs.contains(song) }.flatMap { $0.songs.map(\.id) })
@@ -235,18 +257,27 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func refreshMode() {
+        expanded = false
+        if musicMode {
+            if searching { cancelSearch() }
+            discoveryTask?.cancel()
+            discoveryTask = nil
+            discovery.fetching = false
+        } else {
+            musicRadio.page.stopLoading()
+        }
         stopRadio()
         if let selected { loadSuggestions(for:selected,generation:generation) }
     }
 
     private func loadSuggestions(for song:Song, generation id:UUID) {
         mixTask?.cancel()
+        relatedTask?.cancel()
         discovery.priorPicks.removeAll()
         youtubeMix = []
         watchRelated = []
         if musicMode {
-            suggestions = Array(prioritized([]).prefix(12))
-            updateNowPlaying()
+            rankSongs()
             // The Music queue already supplies the next tracks. Avoid loading
             // another full radio page while the selected song is starting.
             musicRadio.page.stopLoading()
@@ -273,10 +304,10 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         }
         guard let file = Bundle.main.url(forResource:"Search",withExtension:"js"),
               let source = try? String(contentsOf:file,encoding:.utf8) else { return }
-        Task { @MainActor in
+        relatedTask = Task { @MainActor in
             for wait in [2,3,6] {
                 try? await Task.sleep(for:.seconds(wait))
-                guard generation == id else { return }
+                guard !Task.isCancelled, generation == id, !musicMode else { return }
                 let raw: String? = await withCheckedContinuation { continuation in
                     web.callAsyncJavaScript("if(new URL(location.href).searchParams.get('v')!==key)return null; return " +
                         source.trimmingCharacters(in:.whitespacesAndNewlines) + "(null)",
@@ -284,7 +315,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
                             continuation.resume(returning:(try? result.get()) as? String)
                         }
                 }
-                guard generation == id else { return }
+                guard !Task.isCancelled, generation == id, !musicMode else { return }
                 guard let raw, let songs = try? JSONDecoder().decode([Song].self,from:Data(raw.utf8)),
                       !songs.isEmpty else { continue }
                 watchRelated = songs
@@ -326,7 +357,8 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func step(_ delta: Int, ended:Bool = false) {
-        if ended && repeatMode == .one {
+        guard selected != nil || (index == -1 && delta == 1 && !queue.isEmpty) else { return }
+        if ended && repeatMode == .one && selected != nil {
             saveFeedback(completed:true)
             play(index)
             return
@@ -337,7 +369,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
             play(0)
             return
         }
-        if delta == 1, shuffle, queue.indices.contains(index+1), queue[index+1].id != pinnedNext {
+        if delta == 1, shuffle, index >= 0, queue.indices.contains(index+1), queue[index+1].id != pinnedNext {
             queue.swapAt(index+1,Int.random(in:(index+1)..<queue.count))
         }
         if delta == 1, index == queue.count - 1, autoplay,
@@ -427,7 +459,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         }
         stagedID = nil
         loadSuggestions(for:song,generation:id)
-        if discovery.radio && (discovery.mix.count < 6 || discovery.count % 7 == 0) { refreshDiscovery(force:true) }
+        if !musicMode && discovery.radio && (discovery.mix.count < 6 || discovery.count % 7 == 0) { refreshDiscovery(force:true) }
         Task { @MainActor in
             try? await Task.sleep(for:.seconds(4))
             guard generation == id, native == nil, preparing else { return }
@@ -456,7 +488,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
                             if case .failure(let error) = result { print("U_player start", (error as NSError).code) }
                         }
                 }
-                if !preparing && wait >= 3000 && !retried && !track.playing && track.position == 0 &&
+                if wantsPlay && !preparing && wait >= 3000 && !retried && !track.playing && track.position == 0 &&
                     !manualControl && observation == nil && generation == id {
                     retried = true
                     tracePlayback("retrying browser source")
@@ -495,7 +527,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
             status = "Filter missing · browsing disabled"
             return
         }
-        controller.add(self, name: "playback")
+        controller.add(PlaybackMessages(self), name: "playback")
         controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let rules = """
         [
@@ -560,9 +592,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
             musicRadio.page.configuration.userContentController.add(list)
             ready = true
             status = "Filter active"
-            catalog.configuration.userContentController.add(list)
-            scout.configuration.userContentController.add(list)
-            charts.configuration.userContentController.add(list)
+            classicConfig.userContentController.add(list)
         }
     }
 
@@ -581,7 +611,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         }
     }
 
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    fileprivate func receivePlayback(_ message: WKScriptMessage) {
         if message.webView === standby, message.frameInfo.isMainFrame, let stagedID,
            let url = message.frameInfo.request.url,
            URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="v"})?.value == stagedID,
@@ -590,7 +620,10 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
             tracePlayback("staged source ready")
             return
         }
-        guard message.webView === web, message.frameInfo.isMainFrame, let key = selected?.id, message.frameInfo.request.url?.absoluteString.contains(key) == true else { return }
+        guard message.webView === web, message.frameInfo.isMainFrame, let key = selected?.id,
+              let url = message.frameInfo.request.url, url.scheme == "https",
+              ["m.youtube.com","www.youtube.com","youtube.com"].contains(url.host),
+              URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="v"})?.value == key else { return }
         if let data = message.body as? [String: Any] {
             if data["sourceReady"] as? Bool == true {
                 if preparing && native == nil && observation == nil { openMusic() }
@@ -622,7 +655,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
             return
         }
         guard let value = message.body as? String else { return }
-        DispatchQueue.main.async { [weak self] in self?.status = value }
+        if status != value { status = value }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -935,11 +968,15 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func control(_ action: String, _ value: Double = 0) {
-        if action == "toggle" { pendingRadio = false; manualControl = true; wantsPlay = preparing ? !wantsPlay : !track.playing }
+        if action == "toggle" {
+            pendingRadio = false
+            manualControl = true
+            wantsPlay = preparing ? !wantsPlay : !(native.map { $0.timeControlStatus != .paused } ?? track.playing)
+        }
         if action == "seek" {
-            guard value.isFinite else { return }
-            lastSample = value
-            track.position = max(0,value)
+            guard value.isFinite, track.duration > 0 else { return }
+            track.position = min(track.duration,max(0,value))
+            lastSample = track.position
             requestedStart = track.position
         }
         if preparing { return }
@@ -963,7 +1000,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         let token = UUID()
         if action == "seek" { pendingSeek = token }
         web.callAsyncJavaScript("if (!window.uControl) throw Error('Open YouTube first'); await window.uControl(action, value)",
-            arguments: ["action": action, "value": value], in: nil, in: .page) { [weak self] result in
+            arguments: ["action": action, "value": action == "seek" ? requestedStart : value], in: nil, in: .page) { [weak self] result in
             if self?.pendingSeek == token { self?.pendingSeek = nil }
             if case .failure(let error) = result { self?.issues.send(error.localizedDescription) }
         }
@@ -971,8 +1008,6 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
 
     func report(_ phase: ScenePhase) {
         tracePlayback("\(phase) \(native == nil ? "web" : "native") playing=\(track.playing) position=\(Int(track.position))")
-        let audio = AVAudioSession.sharedInstance()
-        print("U_player",phase,native == nil ? "web" : "native", "output",audio.currentRoute.outputs.map { $0.portType.rawValue }, "volume",audio.outputVolume)
         if let session = nowSession {
             tracePlayback("Now Playing phase active=\(session.isActive) eligible=\(session.canBecomeActive)")
             if wantsPlay { activateNowPlaying() }
@@ -1019,11 +1054,14 @@ struct PlayerScreen: View {
             Page(web:browser.musicRadio.page).allowsHitTesting(false).accessibilityHidden(true)
             Page(web:browser.firstPage).allowsHitTesting(false).accessibilityHidden(true)
             Page(web:browser.secondPage).allowsHitTesting(false).accessibilityHidden(true)
-            Page(web:browser.catalog).allowsHitTesting(browser.needsConsent).accessibilityHidden(!browser.needsConsent).zIndex(browser.needsConsent ? 3 : 0)
-            Page(web:browser.charts).allowsHitTesting(false).accessibilityHidden(true)
-            Page(web:browser.scout).allowsHitTesting(false).accessibilityHidden(true)
-            if hybrid { HybridShell(browser:browser) }
-            else { MusicShell(browser:browser,library:browser.library) }
+            if hybrid {
+                HybridShell(browser:browser)
+            } else {
+                Page(web:browser.catalog).allowsHitTesting(browser.needsConsent).accessibilityHidden(!browser.needsConsent).zIndex(browser.needsConsent ? 3 : 0)
+                Page(web:browser.charts).allowsHitTesting(false).accessibilityHidden(true)
+                Page(web:browser.scout).allowsHitTesting(false).accessibilityHidden(true)
+                MusicShell(browser:browser,library:browser.library)
+            }
             if !hybrid && browser.expanded {
                 MusicPanel(browser:browser) { browser.expanded=false }
                     .transition(.move(edge:.bottom)).zIndex(1)
@@ -1078,7 +1116,7 @@ struct PlayerScreen: View {
         .tint(.white)
         .onChange(of:phase,initial:true) { _,next in
             browser.report(next)
-            if next == .active && browser.discovery.radio && browser.discovery.mix.count < 6 { browser.refreshDiscovery() }
+            if !hybrid && next == .active && browser.discovery.radio && browser.discovery.mix.count < 6 { browser.refreshDiscovery() }
             if next == .active && UserDefaults.standard.object(forKey:"googleAutoSync") as? Bool != false {
                 Task { await browser.youtube.sync(browser.library,automatic:true) }
             }

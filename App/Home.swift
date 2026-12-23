@@ -113,7 +113,7 @@ struct MusicShell: View {
         }
         .background(Color.black.ignoresSafeArea())
         .buttonStyle(.plain)
-        .onAppear { browser.prepareDiscovery(); browser.rankSongs() }
+        .onAppear { browser.prepareDiscovery() }
         .onChange(of:browser.ready) { _,ready in
             if ready, let pendingSearch { browser.search(pendingSearch); self.pendingSearch = nil }
         }

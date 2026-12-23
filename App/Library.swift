@@ -191,8 +191,10 @@ struct ListeningHistory: Codable {
 @MainActor
 final class LocalLibrary: ObservableObject {
     private let file: URL
+    private(set) var loadFailed = false
     @Published var lists: [LocalPlaylist] = [] {
         didSet {
+            guard !loadFailed else { return }
             do {
                 try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
                 try JSONEncoder().encode(lists).write(to:file,options:.atomic)
@@ -201,11 +203,14 @@ final class LocalLibrary: ObservableObject {
         }
     }
     @Published var failure = ""
-    init() {
-        file = URL.applicationSupportDirectory.appending(path:"playlists.json")
-        guard FileManager.default.fileExists(atPath:file.path) else { return }
+    init(file:URL = URL.applicationSupportDirectory.appending(path:"playlists.json")) {
+        self.file = file
         do { lists = try JSONDecoder().decode([LocalPlaylist].self,from:Data(contentsOf:file)) }
-        catch { failure = "Could not open your playlists. " + error.localizedDescription }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+        catch {
+            loadFailed = true
+            failure = "Could not open your playlists. Saving is disabled to protect the existing file. " + error.localizedDescription
+        }
     }
 }
 
@@ -225,7 +230,7 @@ struct LibrarySheet: View {
                     name = ""
                     renaming = nil
                     creating = true
-                } label: { Label("New playlist",systemImage:"plus.circle.fill") }
+                } label: { Label("New playlist",systemImage:"plus.circle.fill") }.disabled(library.loadFailed)
                 if !library.failure.isEmpty { Text(library.failure).foregroundStyle(.red) }
                 if library.lists.isEmpty {
                     Text("Save songs from search or Now Playing. Playlists stay on this iPhone. Streaming needs an internet connection.")

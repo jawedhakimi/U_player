@@ -156,7 +156,7 @@ if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.host
       snapshot();
     }, true);
   }
-  setInterval(snapshot, 1000);
+  setInterval(() => { if (window.uOwner === "web") snapshot(); }, 1000);
 }
 
 if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.hostname)) {

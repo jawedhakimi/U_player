@@ -18,10 +18,11 @@
     return {id:d.videoId,seconds:String(lengthOf(d)),title:text(d.title)||"YouTube Music",artist:text(d.shortBylineText)||text(d.longBylineText)||"YouTube Music"};
   }
   function inspect() {
-    const items = rows();
-    const selected = items.find(row=>row.hasAttribute("selected")) || items.find(row=>row.data?.selected);
+    if (!armed && !expected) return;
+    const selected = document.querySelector("ytmusic-player-queue-item[selected],ytmusic-playlist-panel-video-renderer[selected]") ||
+      rows().find(row=>row.data?.selected || row.hasAttribute("selected"));
     const id = selected?.data?.videoId || watch();
-    if (!valid(id) || id === active || (!armed && !expected)) return;
+    if (!valid(id) || id === active) return;
     if (expected && id !== expected) return;
     if (watch() && watch() !== id) return;
     const bar = document.querySelector("ytmusic-player-bar");
@@ -32,7 +33,7 @@
     if (expected === id) { expected = null; return; }
     const explicit = new URL(location.href).searchParams.get("list");
     const playlist = explicit && !explicit.startsWith("RD");
-    const tracks = items.filter(row=>{
+    const tracks = rows().filter(row=>{
       if (playlist || row===selected) return true;
       const type = row.data?.navigationEndpoint?.watchEndpoint?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType;
       return ["MUSIC_VIDEO_TYPE_ATV","MUSIC_VIDEO_TYPE_OMV"].includes(type);
@@ -98,7 +99,8 @@
     if (drag || !duration) return;
     for (const s of document.querySelectorAll("ytmusic-player-bar #progress-bar,ytmusic-player-controls #progress-bar,ytmusic-player-page #progress-bar")) {
       if (s.disabled) s.disabled=false;
-      s.max=duration; s.value=state.position;
+      if (s.max!==duration) s.max=duration;
+      if (s.value!==state.position) s.value=state.position;
     }
     for (const t of document.querySelectorAll("ytmusic-player-bar .time-info,ytmusic-player-controls .current-time,ytmusic-player-bar .current-time,ytmusic-player-bar .time-info-mweb")) {
       if (t.childElementCount) continue;
@@ -155,7 +157,13 @@
     document.head.append(style);
   },{once:true});
   document.addEventListener("yt-navigate-finish",()=>{inspect();paint();});
-  setInterval(()=>{ inspect();paint(); },250);
+  // Native position changes already paint the playing state. Poll only to
+  // catch Music queue changes and restore controls replaced by the site.
+  setInterval(()=>{
+    if (document.hidden) return;
+    inspect();
+    if (state && (!state.playing || expected)) paint();
+  },350);
 })();
 
 (() => {
@@ -186,6 +194,7 @@
     const search = location.pathname === "/search";
     if (!search) {
       filter = "all";
+      document.getElementById("up-empty")?.remove();
       if (!document.querySelector(".up-result")) return;
     }
     let matched = 0;
@@ -227,5 +236,21 @@
     } else empty?.remove();
   }
   window.uMusicFilter = value => { filter=value; update(); };
-  setInterval(update,650);
+  let scheduled = false;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(()=>{ scheduled=false; update(); },120);
+  }
+  // Inspect search rows only when the page changes, never on a playback timer.
+  const changes = new MutationObserver(records=>{
+    if (location.pathname!=="/search") return;
+    if (records.some(r=>r.target.parentElement?.closest("ytmusic-search-page") ||
+        [...r.addedNodes].some(n=>n.nodeType===1 && (n.matches("ytmusic-search-page,ytmusic-responsive-list-item-renderer,ytmusic-card-shelf-renderer") || n.querySelector("ytmusic-search-page"))))) schedule();
+  });
+  changes.observe(document,{subtree:true,childList:true,characterData:true});
+  document.addEventListener("DOMContentLoaded",schedule,{once:true});
+  document.addEventListener("yt-navigate-finish",schedule);
+  window.addEventListener("resize",schedule);
+  window.addEventListener("popstate",schedule);
 })();

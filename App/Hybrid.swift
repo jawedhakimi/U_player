@@ -89,7 +89,15 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         decisionHandler(.allow)
     }
 
-    func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) { loading = false }
+    func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
+        loading = false
+        if webView.url?.path == "/search" { applyFilter() }
+    }
+
+    func applyFilter() {
+        guard page.url?.host == "music.youtube.com" else { return }
+        page.callAsyncJavaScript("window.uMusicFilter?.(value)",arguments:["value":filter],in:nil,in:.page)
+    }
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError failure:Error) {
         guard (failure as NSError).code != NSURLErrorCancelled else { return }
         loading = false
@@ -193,9 +201,7 @@ struct HybridShell:View {
                         Label("Filters",systemImage:site.filter == "all" ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
                             .frame(height:44)
                     }.accessibilityLabel("Filter search results")
-                    .onChange(of:site.filter) { _,value in
-                        site.page.callAsyncJavaScript("window.uMusicFilter?.(value)",arguments:["value":value],in:nil,in:.page)
-                    }
+                    .onChange(of:site.filter) { _,_ in site.applyFilter() }
                     Spacer()
                     SiteOptions(browser:browser,site:site).equatable()
                 }.padding(.horizontal,16)
@@ -217,6 +223,9 @@ struct HybridShell:View {
         .onChange(of:browser.track) { _,_ in site.sync() }
         .onChange(of:browser.showPause) { _,_ in site.sync() }
         .onChange(of:browser.ready) { _,ready in if ready { site.connect(browser) } }
+        .onChange(of:browser.status,initial:true) { _,status in
+            if !browser.ready && status.contains("disabled") { site.error = status; site.loading = false }
+        }
         .sheet(item:$site.login,onDismiss:{ site.page.reload() }) { login in
             MusicLogin(request:login.request)
         }

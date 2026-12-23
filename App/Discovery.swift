@@ -171,7 +171,7 @@ extension Browser {
         if state.explore.isEmpty { state.explore = Array(state.artists.suffix(10).reversed()) }
         let exploreIDs = Set(state.explore.map(\.id))
         state.mix = DiscoveryTaste.blend(ranked,known:known,explore:exploreIDs,offset:state.count)
-        if state.radio && (musicMode || state.priorPicks.isEmpty) {
+        if state.radio && state.priorPicks.isEmpty {
             state.mix = prioritized(state.mix)
         }
         if state.taste.week != state.weeklyKey {
@@ -191,7 +191,7 @@ extension Browser {
 
     func prepareDiscovery() {
         for song in recent + listening.plays.map(\.song) { discovery.taste.mark(song) }
-        rebuildDiscovery()
+        rankSongs()
         discovery.persist()
     }
 
@@ -219,7 +219,7 @@ extension Browser {
     }
 
     func refreshDiscovery(force:Bool = false) {
-        guard ready, !discovery.fetching else { return }
+        guard !musicMode, ready, !discovery.fetching else { return }
         if !force, discovery.mix.count >= 12, let last = discovery.taste.refreshed,
            Date().timeIntervalSince(last) < 3600 { return }
         guard let file = Bundle.main.url(forResource:"Search",withExtension:"js"),
@@ -280,7 +280,7 @@ extension Browser {
     }
 
     func startRadio(seed:Song? = nil) {
-        guard ready else { return }
+        guard !musicMode, ready else { return }
         if discovery.radio { discovery.priorPicks = Set(discovery.mix.prefix(8).map(\.id)) }
         discovery.seed = seed
         discovery.count = 0
@@ -288,14 +288,6 @@ extension Browser {
         autoplay = true
         rebuildDiscovery()
         pendingRadio = true
-        if musicMode && discovery.mix.isEmpty {
-            pendingRadio = false
-            if let seed = seed ?? selected ?? recent.first {
-                queue = [seed]
-                play(0)
-            }
-            return
-        }
         if !discovery.mix.isEmpty { playFresh() }
         refreshDiscovery(force:true)
     }

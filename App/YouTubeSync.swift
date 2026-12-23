@@ -225,6 +225,7 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
 
     func sync(_ library:LocalLibrary, automatic:Bool = false) async {
         guard connected, !busy else { return }
+        guard !library.loadFailed else { message = library.failure; return }
         if automatic, let last = UserDefaults.standard.object(forKey:"youtubeLastRefresh") as? Date,
            Date().timeIntervalSince(last) < 86400 { return }
         busy = true
