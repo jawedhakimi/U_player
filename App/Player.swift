@@ -876,6 +876,7 @@ struct SongRow: View {
 }
 
 struct PlayerScreen: View {
+    @AppStorage("useMusicSite") private var hybrid = true
     @StateObject private var browser = Browser()
     @Environment(\.scenePhase) private var phase
     @State private var issue = ""
@@ -886,7 +887,8 @@ struct PlayerScreen: View {
             Page(web:browser.catalog).allowsHitTesting(browser.needsConsent).accessibilityHidden(!browser.needsConsent).zIndex(browser.needsConsent ? 3 : 0)
             Page(web:browser.charts).allowsHitTesting(false).accessibilityHidden(true)
             Page(web:browser.scout).allowsHitTesting(false).accessibilityHidden(true)
-            MusicShell(browser:browser,library:browser.library)
+            if hybrid { HybridShell(browser:browser) }
+            else { MusicShell(browser:browser,library:browser.library) }
             if browser.expanded {
                 MusicPanel(browser:browser) { browser.expanded=false }
                     .transition(.move(edge:.bottom)).zIndex(1)

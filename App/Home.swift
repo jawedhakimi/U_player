@@ -27,6 +27,7 @@ private extension View {
 struct MusicShell: View {
     @ObservedObject var browser: Browser
     @ObservedObject var library: LocalLibrary
+    @AppStorage("useMusicSite") private var hybrid = true
     @State private var tab = MusicTab.home
     @State private var query = ""
     @State private var editing = false
@@ -295,6 +296,10 @@ struct MusicShell: View {
 
     private var libraryRows: some View {
         VStack(spacing:0) {
+            Button { hybrid=true } label: {
+                Label("YouTube Music interface",systemImage:"music.note").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
+            }
+            Divider()
             Button { browser.showGoogle=true } label: {
                 Label("YouTube sync",systemImage:"arrow.triangle.2.circlepath").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
             }

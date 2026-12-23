@@ -2,12 +2,20 @@
 
 Personal iPhone experiment using the YouTube mobile site inside WKWebView. No subscription, backend or API key is configured. YouTube receives normal web requests and may set cookies. This is independent of Brave.
 
+## Hybrid interface
+
+This branch opens the YouTube Music site for search, public playlists and recommendations. Choose your cookie settings on the site. U_player requests the desktop Safari layout and suspends the site's media playback. Selecting a track sends its video ID, title and artist to the existing native player. Playlist selection queues up to 500 loaded rows in page order. Scroll to load more before picking a track. A single pick uses YouTube Mix and watch recommendations for autoplay.
+
+Use the top menu for local playlists, Google playlist sync or **Classic interface**. From Classic, choose **Library → YouTube Music interface** to return. The site and Google playlist sync are separate. Sign-in opens the existing native sync settings and does not sign the embedded site into a Google account. The site can change its layout or availability. Ad filtering is best effort. Web fallback may pause on lock, and advancing while locked depends on WebKit availability.
+
+Run `node Tests/hybrid.cjs` to check selection and queue handoff. To restore the original build, switch to `codex/pre-hybrid` and rebuild in Xcode.
+
 ## Run on your phone
 
 1. Install full Xcode with iOS support on the Mac. Open U_player.xcodeproj.
 2. Select the U_player target under Signing & Capabilities. Enable automatic signing and select your Apple ID's Personal Team. If the identifier is taken, change it to a unique one.
 3. Connect and trust an iPhone running iOS 17 or later. Enable Developer Mode if prompted. Choose the iPhone as the run destination and press Command-R.
-4. Search for a song or artist and select a result. The search results become the queue. Open Up Next to select another track. Use the menu beside a search result to play it next or append it.
+4. Search for a song or artist and select a result. A single search pick starts a new queue. Open Up Next to select another track. In Classic, use the menu beside a search result to play it next or append it.
 5. Check previous, next and automatic advance at the end of a song. Minimize Now Playing and search again while listening.
 6. When Native audio appears, lock for 60 seconds and test pause, resume and next. Repeat away from the Xcode debugger. Web playback can stop when iOS suspends WebKit. Loading another song needs web access even when the current song is playing natively.
 
