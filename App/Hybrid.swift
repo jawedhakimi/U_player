@@ -9,7 +9,6 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     weak var browser:Browser?
     @Published var error:String?
     @Published var loading = true
-    @Published var back = false
     struct Login:Identifiable {
         let id = UUID()
         let request:URLRequest
@@ -19,7 +18,6 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     @Published var searching = false
     @Published var filter = "all"
     private var address:NSKeyValueObservation?
-    private var history:NSKeyValueObservation?
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -38,9 +36,6 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
                 self?.searching = page.url?.path == "/search"
                 if page.url?.path != "/search" { self?.filter = "all" }
             }
-        }
-        history = page.observe(\.canGoBack,options:[.new]) { [weak self] page,_ in
-            Task { @MainActor in self?.back = page.canGoBack }
         }
         // Only the existing native playback pipeline should produce sound.
         page.setAllMediaPlaybackSuspended(true,completionHandler:nil)
@@ -91,14 +86,6 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             login = Login(request:action.request)
             return
         }
-        if host == "music.youtube.com",url.path == "/watch",
-           let id = URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="v"})?.value,
-           id.range(of:"^[A-Za-z0-9_-]{11}$",options:.regularExpression) != nil {
-            decisionHandler(.cancel)
-            loading = false
-            select([Browser.Song(id:id,title:"YouTube Music",artist:"YouTube Music")],id:id)
-            return
-        }
         decisionHandler(.allow)
     }
 
@@ -120,7 +107,29 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         guard message.frameInfo.isMainFrame, message.webView === page,
               message.frameInfo.securityOrigin.protocol == "https",
               message.frameInfo.securityOrigin.host == "music.youtube.com",
-              let data = message.body as? [String:Any], let id = data["id"] as? String,
+              let data = message.body as? [String:Any], let browser else { return }
+        if let action = data["action"] as? String {
+            switch action {
+            case "toggle": browser.control("toggle")
+            case "next": browser.step(1)
+            case "previous":
+                if browser.index > 0 { browser.step(-1) } else { browser.control("seek",0) }
+            case "seek":
+                if let value = data["value"] as? Double, value.isFinite {
+                    browser.control("seek",min(browser.track.duration,max(0,value)))
+                }
+            case "shuffle": browser.shuffle.toggle()
+            case "repeat":
+                switch browser.repeatMode {
+                case .off: browser.repeatMode = .all
+                case .all: browser.repeatMode = .one
+                case .one: browser.repeatMode = .off
+                }
+            default: break
+            }
+            return
+        }
+        guard let id = data["id"] as? String,
               let rows = data["tracks"] as? [[String:String]], rows.count <= 500 else { return }
         let songs = rows.compactMap { row -> Browser.Song? in
             guard let key = row["id"],key.range(of:"^[A-Za-z0-9_-]{11}$",options:.regularExpression) != nil,
@@ -133,10 +142,17 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     private func select(_ tracks:[Browser.Song],id:String) {
         guard let browser,let index = tracks.firstIndex(where:{$0.id == id}) else { return }
         guard browser.ready else { browser.issues.send("Playback is still preparing. Tap the song again."); return }
+        if browser.selected?.id == id { sync(); return }
         browser.stopRadio()
         browser.queue = tracks
         browser.play(index)
-        browser.expanded = true
+        sync()
+    }
+
+    func sync() {
+        guard let browser,let song = browser.selected,page.url?.host == "music.youtube.com" else { return }
+        let state:[String:Any] = ["id":song.id,"playing":browser.showPause,"position":browser.track.position,"duration":browser.track.duration]
+        page.callAsyncJavaScript("window.uNativeState?.(state)",arguments:["state":state],in:nil,in:.page)
     }
 }
 
@@ -161,12 +177,8 @@ struct HybridShell:View {
     @AppStorage("useMusicSite") private var hybrid = true
     var body:some View {
         VStack(spacing:0) {
-            HStack(spacing:20) {
-                Button { site.page.goBack() } label: { Image(systemName:"chevron.left") }
-                    .disabled(!site.back).accessibilityLabel("Back")
-                Button { site.open() } label: { Label("Music",systemImage:"music.note").bold() }
-                Spacer()
-                if site.searching {
+            if site.searching {
+                HStack(spacing:16) {
                     Menu {
                         Picker("Filter loaded results", selection:$site.filter) {
                             Text("All results").tag("all")
@@ -177,16 +189,16 @@ struct HybridShell:View {
                             Text("Over 20 minutes").tag("long")
                         }
                     } label: {
-                        Image(systemName:site.filter == "all" ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-                            .frame(width:32,height:44)
+                        Label("Filters",systemImage:site.filter == "all" ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                            .frame(height:44)
                     }.accessibilityLabel("Filter search results")
                     .onChange(of:site.filter) { _,value in
                         site.page.callAsyncJavaScript("window.uMusicFilter?.(value)",arguments:["value":value],in:nil,in:.page)
                     }
-                }
-                Button { site.open("library") } label: { Image(systemName:"books.vertical") }.accessibilityLabel("YouTube Music library")
-                SiteOptions(browser:browser,site:site).equatable()
-            }.padding(.horizontal,16)
+                    Spacer()
+                    SiteOptions(browser:browser,site:site).equatable()
+                }.padding(.horizontal,16)
+            }
             ZStack {
                 Page(web:site.page)
                 if site.loading { ProgressView().padding().background(.ultraThinMaterial,in:Circle()) }
@@ -199,18 +211,10 @@ struct HybridShell:View {
                     }.background(.black)
                 }
             }
-            if let song = browser.selected {
-                HStack(spacing:14) {
-                    Button { browser.expanded=true } label: { SongRow(song:song) }
-                    Button { browser.control("toggle") } label: {
-                        Image(systemName:browser.showPause ? "pause.fill":"play.fill").frame(width:38,height:44)
-                    }.accessibilityLabel(browser.showPause ? "Pause":"Play")
-                    Button { browser.step(1) } label: { Image(systemName:"forward.end.fill").frame(width:38,height:44) }
-                        .disabled(!browser.canAdvance).accessibilityLabel("Next track")
-                }.padding(.horizontal,16).padding(.vertical,8).background(.thinMaterial)
-            }
         }.foregroundStyle(.white).background(.black)
         .onAppear { browser.prepareDiscovery(); site.connect(browser) }
+        .onChange(of:browser.track) { _,_ in site.sync() }
+        .onChange(of:browser.showPause) { _,_ in site.sync() }
         .onChange(of:browser.ready) { _,ready in if ready { site.connect(browser) } }
         .sheet(item:$site.login,onDismiss:{ site.page.reload() }) { login in
             MusicLogin(request:login.request)

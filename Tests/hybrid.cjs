@@ -1,42 +1,32 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
-let click, change;
-const calls = [];
-const location = new URL("https://music.youtube.com/playlist?list=PLdemo");
-const window = {webkit:{messageHandlers:{musicSelection:{postMessage:x=>calls.push(x)}}},addEventListener(){}};
-const document = {addEventListener:(name,f)=>click=f,querySelector:()=>null};
+const calls = [], events = {}, ticks = [];
+const location = new URL("https://music.youtube.com/watch?v=abcdefghijk&list=PLtest");
+const window = {webkit:{messageHandlers:{musicSelection:{postMessage:x=>calls.push(x)}}}};
+const tracks = ["abcdefghijk","lmnopqrstuv"].map((videoId,i)=>({
+  data:{videoId,title:{simpleText:"Song"},shortBylineText:{simpleText:"Band"}},
+  hasAttribute:()=>i===0
+}));
+const document={addEventListener:(name,f)=>events[name]=f,querySelector:()=>null,
+  querySelectorAll:s=>s.startsWith("ytmusic-player-queue-item")?tracks:[]};
 vm.runInNewContext(fs.readFileSync("App/MusicBridge.js","utf8"),{
-  location,document,window,URL,setInterval:f=>change=f,setTimeout:f=>f()
+  location,document,window,URL,setInterval:f=>ticks.push(f),setTimeout:f=>f(),clearTimeout(){}
 });
-const row = id => ({data:{playlistItemData:{videoId:id}},querySelector:s=>
-  s.startsWith(".title")?{textContent:id}:s.includes("channel")?{textContent:"Band"}:null});
-const tracks = [row("abcdefghijk"),row("lmnopqrstuv")];
-function tap(path,playlist=true,isTrusted=true) {
-  let stopped=false;
-  const target={closest:s=>s==="a[href]"?new URL(path,location):
-    s.startsWith("ytmusic-responsive")?tracks[1]:
-    playlist && s.startsWith("ytmusic-playlist-shelf")?{querySelectorAll:()=>tracks}:null};
-  click({target,isTrusted,button:0,preventDefault(){stopped=true},stopImmediatePropagation(){}});
-  return stopped;
-}
-assert(!tap("/playlist?list=PLmore"));
-assert(!tap("/channel/artist"));
-assert(!tap("/watch?v=invalid"));
-assert(!tap("/watch?v=lmnopqrstuv",true,false));
-assert(!tap("https://example.com/watch?v=lmnopqrstuv"));
-assert(tap("/watch?v=lmnopqrstuv"));
+ticks[0]();ticks[0]();
 assert.equal(calls.length,1);
-assert.equal(calls[0].id,"lmnopqrstuv");
 assert.equal(calls[0].tracks.length,2);
 assert.equal(calls[0].tracks[1].artist,"Band");
-assert(tap("/watch?v=lmnopqrstuv",false));
-assert.equal(calls[1].tracks.length,1);
-location.href="https://music.youtube.com/watch?v=abcdefghijk";
-change();change();
-assert.equal(calls.length,3);
-assert.equal(calls[2].id,"abcdefghijk");
-console.log("Passed playlist navigation, song selection, queue order, single picks and SPA handoff");
+window.uNativeState({id:"abcdefghijk",playing:true,position:30,duration:200});
+for(const [button,action] of [["#play-pause-button","toggle"],[".next-button","next"],[".previous-button","previous"]]){
+  events.click({target:{closest:s=>s.split(",").includes(button)},isTrusted:true,preventDefault(){},stopImmediatePropagation(){}});
+  assert.equal(calls.at(-1).action,action);
+}
+const slider={getBoundingClientRect:()=>({width:200,left:10})};
+const touch={target:{closest:()=>slider},clientX:160,preventDefault(){},stopImmediatePropagation(){}};
+events.pointerdown(touch);events.pointerup(touch);
+assert.equal(calls.at(-1).value,150);
+console.log("Passed playlist handoff, duplicate guard, playback buttons and seek");
 const radio = new Function("location","document","seed",fs.readFileSync("App/Radio.js","utf8"));
 function entry(videoId,type) {
   return {data:{videoId,title:{simpleText:"Title"},shortBylineText:{simpleText:"Artist"},

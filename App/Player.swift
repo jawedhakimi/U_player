@@ -939,7 +939,7 @@ struct PlayerScreen: View {
             Page(web:browser.scout).allowsHitTesting(false).accessibilityHidden(true)
             if hybrid { HybridShell(browser:browser) }
             else { MusicShell(browser:browser,library:browser.library) }
-            if browser.expanded {
+            if !hybrid && browser.expanded {
                 MusicPanel(browser:browser) { browser.expanded=false }
                     .transition(.move(edge:.bottom)).zIndex(1)
             }
