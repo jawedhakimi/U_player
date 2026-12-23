@@ -10,6 +10,14 @@ YouTube Music provides both the full and minimized player in hybrid mode. The si
 
 Run `node Tests/hybrid.cjs` to check selection and queue handoff. To restore the original build, switch to `codex/pre-hybrid` and rebuild in Xcode.
 
+## Downloads
+
+Open **Downloads** below YouTube Music or in Classic’s Library. Choose **New local song** for a standalone track, or pick a song to associate it with an existing playlist entry. Import from Files or paste a direct HTTPS audio link ending in MP3, M4A, AAC, WAV, AIFF, FLAC or CAF. Use files you have permission to save. YouTube watch links and streaming pages do not provide downloadable files here.
+
+Saved audio appears in **Files → On My iPhone → U_player → Music**. Tap a saved song in Downloads to play the offline queue. Hold a row to share it. Deleting a download also forgets its link. Keep a separate copy before uninstalling the app.
+
+To automate downloads, attach a link with **Save link for automatic download** and enable a U_player playlist or **U_player favorites**. These options start off disabled. The app checks linked tracks on activation and when selections or library contents change. Automatic requests exclude cellular, expensive and constrained connections. Keep the app open to finish transfers. Website likes are separate. Links are stored privately in the app, and expired links need to be replaced.
+
 ## Run on your phone
 
 1. Install full Xcode with iOS support on the Mac. Open U_player.xcodeproj.

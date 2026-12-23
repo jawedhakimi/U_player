@@ -296,6 +296,10 @@ struct MusicShell: View {
 
     private var libraryRows: some View {
         VStack(spacing:0) {
+            Button { browser.showDownloads=true } label: {
+                Label("Downloads",systemImage:"arrow.down.circle").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
+            }
+            Divider()
             Button { hybrid=true } label: {
                 Label("YouTube Music interface",systemImage:"music.note").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
             }

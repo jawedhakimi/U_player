@@ -66,6 +66,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
         var ageDays: Int?
         var views: Int?
         var lengthSeconds: Int?
+        var localOnly:Bool { id.hasPrefix("local-") }
         var url: URL { URL(string: "https://m.youtube.com/watch?v=" + id)! }
         var artwork: String { "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" }
     }
@@ -102,6 +103,10 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
     var selected: Song? { queue.indices.contains(index) ? queue[index] : nil }
 
     let library = LocalLibrary()
+    let downloads = Downloads()
+    @Published var showDownloads = false
+    @Published var offlineQueue = false
+    private var playingFile = false
     let youtube = YouTubeSync()
     @Published var showGoogle = false
     @Published var adding: Song?
@@ -229,10 +234,11 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
     enum RepeatMode:String { case off, all, one }
     private var pinnedNext:String?
     var canAdvance: Bool {
-        (repeatMode == .all && !queue.isEmpty) || queue.indices.contains(index + 1) || (autoplay && !suggestions.isEmpty)
+        (repeatMode == .all && !queue.isEmpty) || queue.indices.contains(index + 1) || (!offlineQueue && autoplay && !suggestions.isEmpty)
     }
 
     func stopRadio() {
+        offlineQueue = false
         pendingRadio = false
         discovery.radio = false
         discovery.seed = nil
@@ -372,7 +378,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
         if delta == 1, shuffle, index >= 0, queue.indices.contains(index+1), queue[index+1].id != pinnedNext {
             queue.swapAt(index+1,Int.random(in:(index+1)..<queue.count))
         }
-        if delta == 1, index == queue.count - 1, autoplay,
+        if delta == 1, index == queue.count - 1, !offlineQueue, autoplay,
            let song = shuffle ? suggestions.randomElement() : suggestions.first {
             queue.append(song)
         }
@@ -391,7 +397,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
     // Stage only one predictable next page. It stays suspended, and its
     // callbacks cannot change playback until the user actually advances.
     private func stageNext() {
-        guard musicMode, !shuffle, repeatMode != .one, stagingTask == nil else { return }
+        guard !playingFile, !offlineQueue, musicMode, !shuffle, repeatMode != .one, stagingTask == nil else { return }
         let current = generation
         stagingTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for:.milliseconds(650))
@@ -436,11 +442,27 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
         let id = generation
         coverTask?.cancel()
         coverArt = nil
-        loadNowPlayingCover()
+        let local = downloads.file(song)
+        let wasLocal = playingFile
+        playingFile = local != nil || song.localOnly || offlineQueue
+        if !playingFile { loadNowPlayingCover() }
         track = Track(title:song.title,artist:song.artist,artwork:song.artwork,available:true,duration:Double(song.lengthSeconds ?? 0))
         tracePlayback("selected track")
         status = "Loading"
         activateAudio()
+        if playingFile {
+            mixTask?.cancel()
+            relatedTask?.cancel()
+            suggestions = []
+            stagedID = nil
+            standby.stopLoading()
+            web.setAllMediaPlaybackSuspended(true,completionHandler:nil)
+            guard let local else { fileFailed(); return }
+            prepareCandidate(local,id:attempt)
+            if !offlineQueue && !song.localOnly { loadSuggestions(for:song,generation:id) }
+            return
+        }
+        if wasLocal { web.setAllMediaPlaybackSuspended(false,completionHandler:nil) }
         if stagedID == song.id, Date().timeIntervalSince(stagedAt) < 300,
            let url = standby.url, url.host == "m.youtube.com", url.path == "/watch",
            URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="v"})?.value == song.id,
@@ -612,6 +634,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
     }
 
     fileprivate func receivePlayback(_ message: WKScriptMessage) {
+        guard !playingFile else { return }
         if message.webView === standby, message.frameInfo.isMainFrame, let stagedID,
            let url = message.frameInfo.request.url,
            URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="v"})?.value == stagedID,
@@ -676,7 +699,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
     private var attempt = UUID()
 
     func openMusic() {
-        guard native == nil, observation == nil, sourceRequest == nil else { return }
+        guard !playingFile, native == nil, observation == nil, sourceRequest == nil else { return }
         let id = UUID()
         attempt = id
         guard let song = selected else { return }
@@ -697,33 +720,58 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
                 return
             }
             tracePlayback("preparing native " + (url.path.contains("manifest") ? "manifest" : "media"))
-            loadingURL = url
-            let item = AVPlayerItem(url:url)
-            item.preferredForwardBufferDuration = 8
-            let candidate = AVPlayer(playerItem:item)
-            candidate.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-            candidate.isMuted = false
-            observation = item.observe(\.status,options:[.initial,.new]) { [weak self] _,_ in
-                DispatchQueue.main.async {
-                    guard let self, id == self.attempt else { return }
-                    if item.status == .failed {
-                        tracePlayback("native failure \((item.error as NSError?)?.code ?? 0), HTTP \(item.errorLog()?.events.last?.errorStatusCode ?? 0)")
-                        self.tryAlternate(id)
-                    } else if item.status == .readyToPlay && self.native == nil && !self.starting {
-                        self.starting = true
-                        self.begin(candidate,id)
-                    }
+            prepareCandidate(url,id:id)
+        }
+    }
+
+    func stopDownloads() {
+        guard offlineQueue else { return }
+        generation = UUID()
+        wantsPlay = false
+        preparing = false
+        closeMusic(restore:false)
+        index = -1
+        queue = []
+        track = Track()
+        offlineQueue = false
+    }
+
+    private func fileFailed() {
+        closeMusic(restore:false)
+        preparing = false
+        wantsPlay = false
+        track.playing = false
+        issues.send("The saved audio is missing or unreadable. Check Downloads.")
+    }
+
+    private func prepareCandidate(_ url:URL,id:UUID) {
+        loadingURL = url
+        let item = AVPlayerItem(url:url)
+        item.preferredForwardBufferDuration = 8
+        let candidate = AVPlayer(playerItem:item)
+        candidate.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        candidate.isMuted = false
+        observation = item.observe(\.status,options:[.initial,.new]) { [weak self] _,_ in
+            DispatchQueue.main.async {
+                guard let self, id == self.attempt else { return }
+                if item.status == .failed {
+                    tracePlayback("native failure \((item.error as NSError?)?.code ?? 0), HTTP \(item.errorLog()?.events.last?.errorStatusCode ?? 0)")
+                    self.tryAlternate(id)
+                } else if item.status == .readyToPlay && self.native == nil && !self.starting {
+                    self.starting = true
+                    self.begin(candidate,id)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline:.now()+8) { [weak self] in
-                guard let self, id == self.attempt, self.native == nil else { return }
-                self.tryAlternate(id)
-            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+8) { [weak self] in
+            guard let self, id == self.attempt, self.native == nil else { return }
+            self.tryAlternate(id)
         }
     }
 
     private func tryAlternate(_ id: UUID) {
         guard id == attempt else { return }
+        if playingFile { fileFailed(); return }
         if let loadingURL { rejected.insert(loadingURL) }
         closeMusic()
         openMusic()
@@ -750,13 +798,15 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
                     tracePlayback("decoder primed=\(ready)")
                 }
                 native = player
-                do {
-                    _ = try await web.evaluateJavaScript("window.uTransfer(null,false); true")
-                    guard id == attempt else { return }
-                    await web.setAllMediaPlaybackSuspended(true)
-                } catch {
-                    if id == attempt { native = nil; closeMusic() }
-                    return
+                if !playingFile {
+                    do {
+                        _ = try await web.evaluateJavaScript("window.uTransfer(null,false); true")
+                        guard id == attempt else { return }
+                        await web.setAllMediaPlaybackSuspended(true)
+                    } catch {
+                        if id == attempt { native = nil; closeMusic() }
+                        return
+                    }
                 }
                 guard id == attempt else { return }
                 if preparing && requestedStart != pos {
@@ -848,6 +898,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
         nowSession?.delegate = nil
         nowSession = nil
         native = nil
+        guard !playingFile else { return }
         web.setAllMediaPlaybackSuspended(false,completionHandler:nil)
         guard restore else { return }
         web.callAsyncJavaScript("await window.uTransfer(pos,play,'web')", arguments: ["pos": position.isFinite ? position : track.position, "play":resume], in:nil, in:.page)
@@ -925,7 +976,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
             heardSeconds += delta
             if previous < 30 && heardSeconds >= 30 { saveFeedback() }
         }
-        guard let song = selected, !recorded else { return }
+        guard let song = selected, !song.localOnly, !recorded else { return }
         recorded = true
         radioRetries = 0
         discovery.taste.mark(song)
@@ -997,6 +1048,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, MPNowPlay
             if wantsPlay && action == "toggle" { activateNowPlaying() }
             return
         }
+        if playingFile { if action == "toggle" { play(index) }; return }
         let token = UUID()
         if action == "seek" { pendingSeek = token }
         web.callAsyncJavaScript("if (!window.uControl) throw Error('Open YouTube first'); await window.uControl(action, value)",
@@ -1046,6 +1098,7 @@ struct SongRow: View {
 struct PlayerScreen: View {
     @AppStorage("useMusicSite") private var hybrid = true
     @StateObject private var browser = Browser()
+    @AppStorage("likedTracks") private var likes = Data()
     @Environment(\.scenePhase) private var phase
     @State private var issue = ""
     @State private var showingIssue = false
@@ -1073,6 +1126,13 @@ struct PlayerScreen: View {
             if browser.needsConsent {
                 Button("Cancel") { browser.cancelSearch() }.buttonStyle(.borderedProminent).tint(.black).padding()
             }
+        }
+        .sheet(isPresented:$browser.showDownloads) {
+            DownloadsView(browser:browser,store:browser.downloads,library:browser.library)
+        }
+        .onChange(of:likes) { _,_ in browser.downloads.sync(browser.library,likes:likes) }
+        .onReceive(browser.library.$lists.dropFirst()) { _ in
+            Task { @MainActor in browser.downloads.sync(browser.library,likes:likes) }
         }
         .sheet(isPresented:$browser.showGoogle) {
             GoogleSettings(sync:browser.youtube,library:browser.library)
@@ -1116,6 +1176,7 @@ struct PlayerScreen: View {
         .tint(.white)
         .onChange(of:phase,initial:true) { _,next in
             browser.report(next)
+            if next == .active { browser.downloads.sync(browser.library,likes:likes) }
             if !hybrid && next == .active && browser.discovery.radio && browser.discovery.mix.count < 6 { browser.refreshDiscovery() }
             if next == .active && UserDefaults.standard.object(forKey:"googleAutoSync") as? Bool != false {
                 Task { await browser.youtube.sync(browser.library,automatic:true) }
@@ -1326,7 +1387,7 @@ struct MusicPanel: View {
     }
 }
 
-private struct SeekBar: View {
+struct SeekBar: View {
     let position: Double
     let duration: Double
     @Binding var preview: Double?

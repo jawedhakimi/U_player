@@ -151,7 +151,7 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     private func select(_ tracks:[Browser.Song],id:String) {
         guard let browser,let index = tracks.firstIndex(where:{$0.id == id}) else { return }
         guard browser.ready else { browser.issues.send("Playback is still preparing. Tap the song again."); return }
-        if browser.selected?.id == id { sync(); return }
+        if browser.selected?.id == id && !browser.offlineQueue { sync(); return }
         browser.stopRadio()
         browser.queue = tracks
         browser.play(index)
@@ -159,7 +159,7 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     }
 
     func sync() {
-        guard let browser,let song = browser.selected,page.url?.host == "music.youtube.com" else { return }
+        guard let browser,!browser.offlineQueue,let song = browser.selected,!song.localOnly,page.url?.host == "music.youtube.com" else { return }
         let state:[String:Any] = ["id":song.id,"playing":browser.showPause,"position":browser.track.position,"duration":browser.track.duration]
         page.callAsyncJavaScript("window.uNativeState?.(state)",arguments:["state":state],in:nil,in:.page)
     }
@@ -218,6 +218,10 @@ struct HybridShell:View {
                     }.background(.black)
                 }
             }
+            Button { browser.showDownloads=true } label: {
+                Label(browser.offlineQueue ? (browser.selected?.title ?? "Downloads") : "Downloads",systemImage:"arrow.down.circle")
+                    .font(.subheadline.weight(.medium)).lineLimit(1).frame(maxWidth:.infinity,minHeight:38).contentShape(Rectangle())
+            }.background(.thinMaterial)
         }.foregroundStyle(.white).background(.black)
         .onAppear { browser.prepareDiscovery(); site.connect(browser) }
         .onChange(of:browser.track) { _,_ in site.sync() }

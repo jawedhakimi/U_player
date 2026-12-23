@@ -13,6 +13,7 @@
 		164CCABA7204D7A6BBD72396 /* Home.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE6F5CCCCF4E83FDC7C8 /* Home.swift */; };
 		164CCAC17204D7A6BBD72396 /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE715CCCCF4E83FDC7C8 /* Discovery.swift */; };
 		164CCAC37204D7A6BBD72396 /* Hybrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE735CCCCF4E83FDC7C8 /* Hybrid.swift */; };
+		164CCAFA7204D7A6BBD72396 /* Downloads.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CEFA5CCCCF4E83FDC7C8 /* Downloads.swift */; };
 		245232780695B691443E9073 /* Filter.js in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7031790FFEF5576AA5 /* Filter.js */; };
 		2452327A0695B691443E9073 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7231790FFEF5576AA5 /* Assets.xcassets */; };
 		245232790695B691443E9073 /* Search.js in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7131790FFEF5576AA5 /* Search.js */; };
@@ -34,6 +35,7 @@
 		E474CE6F5CCCCF4E83FDC7C8 /* Home.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Home.swift; sourceTree = "<group>"; };
 		E474CE715CCCCF4E83FDC7C8 /* Discovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Discovery.swift; sourceTree = "<group>"; };
 		E474CE735CCCCF4E83FDC7C8 /* Hybrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hybrid.swift; sourceTree = "<group>"; };
+		E474CEFA5CCCCF4E83FDC7C8 /* Downloads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Downloads.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -68,6 +70,7 @@
 				E474CE6F5CCCCF4E83FDC7C8 /* Home.swift */,
 				E474CE715CCCCF4E83FDC7C8 /* Discovery.swift */,
 				E474CE735CCCCF4E83FDC7C8 /* Hybrid.swift */,
+				E474CEFA5CCCCF4E83FDC7C8 /* Downloads.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -147,6 +150,7 @@
 				164CCABA7204D7A6BBD72396 /* Home.swift in Sources */,
 				164CCAC17204D7A6BBD72396 /* Discovery.swift in Sources */,
 				164CCAC37204D7A6BBD72396 /* Hybrid.swift in Sources */,
+				164CCAFA7204D7A6BBD72396 /* Downloads.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
