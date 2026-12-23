@@ -31,6 +31,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
     @Published var track = Track()
     let issues = PassthroughSubject<String, Never>()
+    private(set) var siteRules:WKContentRuleList?
     @Published var ready = false
     let web: WKWebView
     struct Song: Codable, Identifiable, Equatable {
@@ -173,11 +174,15 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     @Published var suggestions: [Song] = []
     private var recorded = false
     private var mixTask: Task<Void,Never>?
+    let musicRadio = MusicRadio()
+    private var musicPicks:[Song] = []
+    var musicMode:Bool { UserDefaults.standard.object(forKey:"useMusicSite") as? Bool ?? true }
     private var youtubeMix: [Song] = []
     private var watchRelated: [Song] = []
-    var related: [Song] { youtubeMix + watchRelated }
+    var related: [Song] { musicMode ? musicPicks : youtubeMix + watchRelated }
     var suggestedSource:String {
         guard let next = suggestions.first else { return "Suggestions" }
+        if musicPicks.contains(next) { return "Suggested next · YouTube Music" }
         if youtubeMix.contains(next) { return "Suggested next · YouTube Mix" }
         if watchRelated.contains(next) { return "Suggested next · YouTube" }
         return "Suggested next"
@@ -185,20 +190,30 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
 
     func prioritized(_ fallback:[Song]) -> [Song] {
         let skipped = listening.plays.prefix(50).filter { $0.skipped == true && ($0.seconds ?? 0) < 15 }.map(\.song)
-        return discovery.taste.upNext(related:related,fallback:fallback,excluding:queue + skipped + recent.prefix(10))
+        return discovery.taste.upNext(related:related,fallback:musicMode ? [] : fallback,excluding:queue + skipped + recent.prefix(10))
     }
+    @Published var shuffle = false
+    @Published var repeatMode = RepeatMode.off { didSet { updateNowPlaying() } }
+    enum RepeatMode:String { case off, all, one }
+    private var pinnedNext:String?
     var canAdvance: Bool {
-        queue.indices.contains(index + 1) || (autoplay && !suggestions.isEmpty)
+        (repeatMode == .all && !queue.isEmpty) || queue.indices.contains(index + 1) || (autoplay && !suggestions.isEmpty)
     }
 
     func stopRadio() {
         pendingRadio = false
         discovery.radio = false
         discovery.seed = nil
+        musicPicks = []
     }
 
     func rankSongs() {
         rebuildDiscovery()
+        if musicMode {
+            suggestions = Array(prioritized([]).prefix(12))
+            updateNowPlaying()
+            return
+        }
         if discovery.radio { updateNowPlaying(); return }
         guard let song = selected ?? recent.first else { suggestions=[]; return }
         let liked = (try? JSONDecoder().decode(Set<String>.self,from:UserDefaults.standard.data(forKey:"likedTracks") ?? Data())) ?? []
@@ -209,12 +224,27 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         updateNowPlaying()
     }
 
+    func refreshMode() {
+        stopRadio()
+        if let selected { loadSuggestions(for:selected,generation:generation) }
+    }
+
     private func loadSuggestions(for song:Song, generation id:UUID) {
         mixTask?.cancel()
         discovery.priorPicks.removeAll()
         youtubeMix = []
         watchRelated = []
         rankSongs()
+        if musicMode {
+            mixTask = Task { [weak self, musicRadio] in
+                let tracks = await musicRadio.tracks(song.id)
+                guard !Task.isCancelled, let self, self.generation == id else { return }
+                tracePlayback("Music radio candidates=\(tracks.count)")
+                if !tracks.isEmpty { self.musicPicks = tracks }
+                self.rankSongs()
+            }
+            return
+        }
         mixTask = Task { [weak self] in
             let tracks = await YouTubeMix.fetch(song.id)
             guard !Task.isCancelled, let self, self.generation == id else { return }
@@ -246,6 +276,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func enqueue(_ song:Song, next:Bool) {
+        if next { pinnedNext = song.id }
         queue.insert(song,at:next ? index + 1 : queue.count)
         suggestions.removeAll { $0 == song }
         updateNowPlaying()
@@ -276,12 +307,27 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func step(_ delta: Int, ended:Bool = false) {
-        if delta == 1, index == queue.count - 1, autoplay, let song = suggestions.first {
+        if ended && repeatMode == .one {
+            saveFeedback(completed:true)
+            play(index)
+            return
+        }
+        if delta == 1 && index == queue.count-1 && repeatMode == .all && !queue.isEmpty {
+            saveFeedback(skipped:!ended,completed:ended)
+            if shuffle { queue.shuffle() }
+            play(0)
+            return
+        }
+        if delta == 1, shuffle, queue.indices.contains(index+1), queue[index+1].id != pinnedNext {
+            queue.swapAt(index+1,Int.random(in:(index+1)..<queue.count))
+        }
+        if delta == 1, index == queue.count - 1, autoplay,
+           let song = shuffle ? suggestions.randomElement() : suggestions.first {
             queue.append(song)
         }
         if ended { saveFeedback(completed:true) }
         guard queue.indices.contains(index + delta) else {
-            if discovery.radio && autoplay && delta == 1 {
+            if !musicMode && discovery.radio && autoplay && delta == 1 {
                 pendingRadio = true
                 refreshDiscovery(force:true)
             }
@@ -296,6 +342,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         pendingRadio = false
         if discovery.radio { discovery.count += 1 }
         closeMusic(restore:false)
+        pinnedNext = nil
         index = target
         let song = queue[target]
         recorded = false
@@ -442,6 +489,8 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
                 return
             }
             controller.add(list)
+            siteRules = list
+            musicRadio.page.configuration.userContentController.add(list)
             ready = true
             status = "Filter active"
             catalog.configuration.userContentController.add(list)
@@ -883,6 +932,7 @@ struct PlayerScreen: View {
     @State private var showingIssue = false
     var body: some View {
         ZStack {
+            Page(web:browser.musicRadio.page).allowsHitTesting(false).accessibilityHidden(true)
             Page(web:browser.web).allowsHitTesting(false).accessibilityHidden(true)
             Page(web:browser.catalog).allowsHitTesting(browser.needsConsent).accessibilityHidden(!browser.needsConsent).zIndex(browser.needsConsent ? 3 : 0)
             Page(web:browser.charts).allowsHitTesting(false).accessibilityHidden(true)
@@ -895,6 +945,7 @@ struct PlayerScreen: View {
             }
         }
         .animation(.snappy(duration:0.3),value:browser.expanded)
+        .onChange(of:hybrid) { _,_ in browser.refreshMode() }
         .overlay(alignment:.topTrailing) {
             if browser.needsConsent {
                 Button("Cancel") { browser.cancelSearch() }.buttonStyle(.borderedProminent).tint(.black).padding()
@@ -975,6 +1026,29 @@ struct RouteButton: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
+// Keep the presented menu independent of half-second playhead updates.
+private struct PlaybackMenu: View, Equatable {
+    let browser:Browser
+    let song:Browser.Song?
+    let browse:()->Void
+    static func == (lhs:Self,rhs:Self) -> Bool { lhs.browser === rhs.browser && lhs.song == rhs.song }
+    var body:some View {
+        Menu {
+            if let song {
+                FeedbackButtons(browser:browser,song:song)
+                Button("Start discovery radio",systemImage:"dot.radiowaves.left.and.right") { browser.startRadio(seed:song) }
+            }
+            Button("Minimize player", systemImage:"magnifyingglass", action:browse)
+            if let song {
+                Button("Add to playlist",systemImage:"text.badge.plus") { browser.playlists(song) }
+            }
+            if let url = song?.url { ShareLink(item:url) }
+        } label: {
+            Image(systemName:"ellipsis").frame(width:32,height:32).background(.white.opacity(0.17),in:Circle())
+        }.accessibilityLabel("Track options")
+    }
+}
+
 struct MusicPanel: View {
     @ObservedObject var browser: Browser
     let browse: () -> Void
@@ -1044,19 +1118,7 @@ struct MusicPanel: View {
                                     } label: {
                                         Image(systemName:favorites.contains(key) ? "star.fill" : "star")
                                     }.accessibilityLabel(favorites.contains(key) ? "Remove favorite" : "Favorite")
-                                    Menu {
-                                        if let song = browser.selected {
-                                            FeedbackButtons(browser:browser,song:song)
-                                            Button("Start discovery radio",systemImage:"dot.radiowaves.left.and.right") { browser.startRadio(seed:song) }
-                                        }
-                                        Button("Minimize player", systemImage:"magnifyingglass", action:browse)
-                                        if let song = browser.selected {
-                                            Button("Add to playlist",systemImage:"text.badge.plus") { browser.playlists(song) }
-                                        }
-                                        if let url = browser.selected?.url { ShareLink(item:url) }
-                                    } label: {
-                                        Image(systemName:"ellipsis").frame(width:32,height:32).background(.white.opacity(0.17),in:Circle())
-                                    }
+                                    PlaybackMenu(browser:browser,song:browser.selected,browse:browse).equatable()
                                 }
                                 VStack(spacing:0) {
                                     SeekBar(position:track.position,duration:track.duration,preview:$scrub) {
@@ -1088,6 +1150,26 @@ struct MusicPanel: View {
                                 .font(.caption).foregroundStyle(.secondary)
                             Spacer(minLength:12)
                             HStack {
+                                Button { browser.shuffle.toggle() } label: {
+                                    Image(systemName:"shuffle").frame(width:40,height:44)
+                                }.foregroundStyle(browser.shuffle ? Color.pink : .white)
+                                    .accessibilityLabel("Shuffle").accessibilityValue(browser.shuffle ? "On":"Off")
+                                Spacer()
+                                Button {
+                                    switch browser.repeatMode {
+                                    case .off: browser.repeatMode = .all
+                                    case .all: browser.repeatMode = .one
+                                    case .one: browser.repeatMode = .off
+                                    }
+                                } label: {
+                                    Image(systemName:browser.repeatMode == .one ? "repeat.1":"repeat").frame(width:40,height:44)
+                                }.foregroundStyle(browser.repeatMode == .off ? Color.white : .pink)
+                                    .accessibilityLabel("Repeat").accessibilityValue(browser.repeatMode.rawValue)
+                                Spacer()
+                                Button { browser.playlists(browser.selected) } label: {
+                                    Image(systemName:"text.badge.plus").frame(width:40,height:44)
+                                }.accessibilityLabel("Add to playlist")
+                                Spacer()
                                 RouteButton().frame(width:46,height:46)
                                 Spacer()
                                 Button { browser.showQueue=true } label: { Label("Up Next",systemImage:"list.bullet") }

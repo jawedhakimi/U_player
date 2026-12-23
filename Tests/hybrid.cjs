@@ -37,3 +37,17 @@ change();change();
 assert.equal(calls.length,3);
 assert.equal(calls[2].id,"abcdefghijk");
 console.log("Passed playlist navigation, song selection, queue order, single picks and SPA handoff");
+const radio = new Function("location","document","seed",fs.readFileSync("App/Radio.js","utf8"));
+function entry(videoId,type) {
+  return {data:{videoId,title:{simpleText:"Title"},shortBylineText:{simpleText:"Artist"},
+    lengthText:{simpleText:"3:15"},navigationEndpoint:{watchEndpoint:{
+      watchEndpointMusicSupportedConfigs:{watchEndpointMusicConfig:{musicVideoType:"MUSIC_VIDEO_TYPE_"+type}}
+    }}}};
+}
+const page = {querySelectorAll:()=>[entry("abcdefghijk","ATV"),entry("lmnopqrstuv","OMV"),
+  entry("01234567890","UGC"),entry("98765432109","PODCAST_EPISODE"),entry("mnopqrstuvw","ATV"),entry("mnopqrstuvw","ATV")]};
+assert.equal(radio(location,page,"lmnopqrstuv"),null);
+const results=JSON.parse(radio(location,page,"abcdefghijk"));
+assert.deepEqual(results.map(x=>x.id),["lmnopqrstuv","mnopqrstuvw"]);
+assert.equal(results[0].lengthSeconds,195);
+console.log("Passed music-only radio, stale seed, deduplication and duration checks");

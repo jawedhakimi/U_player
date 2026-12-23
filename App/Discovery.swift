@@ -171,7 +171,7 @@ extension Browser {
         if state.explore.isEmpty { state.explore = Array(state.artists.suffix(10).reversed()) }
         let exploreIDs = Set(state.explore.map(\.id))
         state.mix = DiscoveryTaste.blend(ranked,known:known,explore:exploreIDs,offset:state.count)
-        if state.radio && state.priorPicks.isEmpty {
+        if state.radio && (musicMode || state.priorPicks.isEmpty) {
             state.mix = prioritized(state.mix)
         }
         if state.taste.week != state.weeklyKey {
@@ -288,6 +288,14 @@ extension Browser {
         autoplay = true
         rebuildDiscovery()
         pendingRadio = true
+        if musicMode && discovery.mix.isEmpty {
+            pendingRadio = false
+            if let seed = seed ?? selected ?? recent.first {
+                queue = [seed]
+                play(0)
+            }
+            return
+        }
         if !discovery.mix.isEmpty { playFresh() }
         refreshDiscovery(force:true)
     }
@@ -315,7 +323,7 @@ extension Browser {
 }
 
 struct FeedbackButtons: View {
-    @ObservedObject var browser:Browser
+    let browser:Browser
     let song: Browser.Song
     var body: some View {
         Button("Not for me",systemImage:"hand.thumbsdown") { browser.reject(song,artist:false) }

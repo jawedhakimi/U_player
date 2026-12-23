@@ -3,12 +3,22 @@ import WebKit
 
 @MainActor
 final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+    static let agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
     static let home = URL(string:"https://music.youtube.com/")!
     let page:WKWebView
     weak var browser:Browser?
     @Published var error:String?
     @Published var loading = true
     @Published var back = false
+    struct Login:Identifiable {
+        let id = UUID()
+        let request:URLRequest
+    }
+    @Published var login:Login?
+    private var installedRules = false
+    @Published var searching = false
+    @Published var filter = "all"
+    private var address:NSKeyValueObservation?
     private var history:NSKeyValueObservation?
 
     override init() {
@@ -20,9 +30,15 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         page = WKWebView(frame:.zero,configuration:config)
         super.init()
         page.navigationDelegate = self
-        page.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
+        page.customUserAgent = Self.agent
         page.allowsBackForwardNavigationGestures = true
         page.scrollView.keyboardDismissMode = .onDrag
+        address = page.observe(\.url,options:[.new]) { [weak self] page,_ in
+            Task { @MainActor in
+                self?.searching = page.url?.path == "/search"
+                if page.url?.path != "/search" { self?.filter = "all" }
+            }
+        }
         history = page.observe(\.canGoBack,options:[.new]) { [weak self] page,_ in
             Task { @MainActor in self?.back = page.canGoBack }
         }
@@ -43,10 +59,16 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         let controller = page.configuration.userContentController
         controller.removeScriptMessageHandler(forName:"musicSelection")
         controller.add(self,name:"musicSelection")
+        guard let rules = player.siteRules else { return }
+        if !installedRules {
+            controller.add(rules)
+            installedRules = true
+        }
         if page.url == nil && error == nil { open() }
     }
 
     func open(_ path:String = "") {
+        guard installedRules else { return }
         error = nil
         loading = true
         page.load(URLRequest(url:Self.home.appendingPathComponent(path)))
@@ -66,7 +88,7 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         if host == "accounts.google.com" {
             decisionHandler(.cancel)
             loading = false
-            browser?.showGoogle = true
+            login = Login(request:action.request)
             return
         }
         if host == "music.youtube.com",url.path == "/watch",
@@ -118,6 +140,21 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
     }
 }
 
+private struct SiteOptions:View, Equatable {
+    let browser:Browser
+    let site:MusicSite
+    @AppStorage("useMusicSite") private var hybrid = true
+    static func == (lhs:Self,rhs:Self) -> Bool { lhs.browser === rhs.browser && lhs.site === rhs.site }
+    var body:some View {
+        Menu {
+            Button("Reload",systemImage:"arrow.clockwise") { site.page.reload() }
+            Button("Local playlists",systemImage:"music.note.list") { browser.playlists() }
+            Button("YouTube Music library",systemImage:"books.vertical") { site.open("library") }
+            Button("Classic interface",systemImage:"rectangle.grid.2x2") { hybrid=false }
+        } label: { Image(systemName:"ellipsis.circle").frame(width:36,height:44) }.accessibilityLabel("Options")
+    }
+}
+
 struct HybridShell:View {
     @ObservedObject var browser:Browser
     @StateObject private var site = MusicSite()
@@ -129,13 +166,26 @@ struct HybridShell:View {
                     .disabled(!site.back).accessibilityLabel("Back")
                 Button { site.open() } label: { Label("Music",systemImage:"music.note").bold() }
                 Spacer()
+                if site.searching {
+                    Menu {
+                        Picker("Filter loaded results", selection:$site.filter) {
+                            Text("All results").tag("all")
+                            Text("Music only").tag("music")
+                            Text("1M+ views or plays").tag("popular")
+                            Text("Under 4 minutes").tag("short")
+                            Text("4–20 minutes").tag("medium")
+                            Text("Over 20 minutes").tag("long")
+                        }
+                    } label: {
+                        Image(systemName:site.filter == "all" ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                            .frame(width:32,height:44)
+                    }.accessibilityLabel("Filter search results")
+                    .onChange(of:site.filter) { _,value in
+                        site.page.callAsyncJavaScript("window.uMusicFilter?.(value)",arguments:["value":value],in:nil,in:.page)
+                    }
+                }
                 Button { site.open("library") } label: { Image(systemName:"books.vertical") }.accessibilityLabel("YouTube Music library")
-                Menu {
-                    Button("Reload",systemImage:"arrow.clockwise") { site.page.reload() }
-                    Button("Local playlists",systemImage:"music.note.list") { browser.playlists() }
-                    Button("Google playlist sync",systemImage:"arrow.triangle.2.circlepath") { browser.showGoogle=true }
-                    Button("Classic interface",systemImage:"rectangle.grid.2x2") { hybrid=false }
-                } label: { Image(systemName:"ellipsis.circle").frame(width:36,height:44) }
+                SiteOptions(browser:browser,site:site).equatable()
             }.padding(.horizontal,16)
             ZStack {
                 Page(web:site.page)
@@ -161,6 +211,110 @@ struct HybridShell:View {
             }
         }.foregroundStyle(.white).background(.black)
         .onAppear { browser.prepareDiscovery(); site.connect(browser) }
+        .onChange(of:browser.ready) { _,ready in if ready { site.connect(browser) } }
+        .sheet(item:$site.login,onDismiss:{ site.page.reload() }) { login in
+            MusicLogin(request:login.request)
+        }
         .onDisappear { site.disconnect() }
+    }
+}
+
+// Independent, silent Music radio page. Never navigate the user's search page.
+@MainActor
+final class MusicRadio {
+    let page:WKWebView
+    init() {
+        let config = WKWebViewConfiguration()
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.allowsInlineMediaPlayback = true
+        page = WKWebView(frame:.zero,configuration:config)
+        page.customUserAgent = MusicSite.agent
+        page.setAllMediaPlaybackSuspended(true,completionHandler:nil)
+    }
+
+    func tracks(_ seed:String) async -> [Browser.Song] {
+        guard !Task.isCancelled,seed.range(of:"^[A-Za-z0-9_-]{11}$",options:.regularExpression) != nil,
+              let url = URL(string:"https://music.youtube.com/watch?v=\(seed)&list=RDAMVM\(seed)"),
+              let file = Bundle.main.url(forResource:"Radio",withExtension:"js"),
+              let source = try? String(contentsOf:file,encoding:.utf8) else { return [] }
+        page.load(URLRequest(url:url))
+        for _ in 0..<18 {
+            do { try await Task.sleep(for:.milliseconds(600)) } catch { return [] }
+            guard !Task.isCancelled else { return [] }
+            let result:String? = await withCheckedContinuation { continuation in
+                page.callAsyncJavaScript(source,arguments:["seed":seed],in:nil,in:.page) { response in
+                    continuation.resume(returning:(try? response.get()) as? String)
+                }
+            }
+            if let raw = result,
+               let songs = try? JSONDecoder().decode([Browser.Song].self,from:Data(raw.utf8)), !songs.isEmpty {
+                return songs
+            }
+        }
+        return []
+    }
+}
+
+// The sign-in view has no scripts, message handlers, content filters or
+// custom browser identity. WebKit manages the persistent session itself.
+private struct MusicLogin:View {
+    let request:URLRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var host = "accounts.google.com"
+    @State private var failure:String?
+    var body:some View {
+        NavigationStack {
+            Group {
+                if let failure {
+                    ContentUnavailableView("Sign-in unavailable",systemImage:"person.crop.circle.badge.exclamationmark",
+                                           description:Text(failure))
+                } else {
+                    AccountPage(request:request,host:$host,failure:$failure) { dismiss() }
+                }
+            }
+            .navigationTitle(host)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+private struct AccountPage:UIViewRepresentable {
+    let request:URLRequest
+    @Binding var host:String
+    @Binding var failure:String?
+    let finish:()->Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context:Context) -> WKWebView {
+        let page = WKWebView()
+        page.navigationDelegate = context.coordinator
+        page.load(request)
+        return page
+    }
+    func updateUIView(_ page:WKWebView,context:Context) {}
+    final class Coordinator:NSObject,WKNavigationDelegate {
+        let owner:AccountPage
+        init(_ owner:AccountPage) { self.owner = owner }
+        func webView(_ page:WKWebView,decidePolicyFor action:WKNavigationAction,
+                     decisionHandler:@escaping (WKNavigationActionPolicy)->Void) {
+            guard action.targetFrame?.isMainFrame != false else { decisionHandler(.allow); return }
+            guard let url = action.request.url, url.scheme == "https", let host = url.host,
+                  ["accounts.google.com","accounts.youtube.com","consent.google.com","consent.youtube.com",
+                   "www.youtube.com","youtube.com","music.youtube.com","myaccount.google.com"].contains(host)
+            else {
+                decisionHandler(.cancel)
+                owner.failure = "This sign-in step requires a different browser."
+                return
+            }
+            owner.host = host
+            decisionHandler(.allow)
+        }
+        func webView(_ page:WKWebView,didFinish navigation:WKNavigation!) {
+            if page.url?.host == "music.youtube.com" { owner.finish() }
+        }
+        func webView(_ page:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
+            if (error as NSError).code != NSURLErrorCancelled { owner.failure = error.localizedDescription }
+        }
     }
 }

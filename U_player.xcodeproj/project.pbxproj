@@ -17,6 +17,7 @@
 		2452327A0695B691443E9073 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7231790FFEF5576AA5 /* Assets.xcassets */; };
 		245232790695B691443E9073 /* Search.js in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7131790FFEF5576AA5 /* Search.js */; };
 		2BA2327D0695B691443E9073 /* MusicBridge.js in Resources */ = {isa = PBXBuildFile; fileRef = 55DFAE7D31790FFEF5576AA5 /* MusicBridge.js */; };
+		2BA2327E0695B691443E9073 /* Radio.js in Resources */ = {isa = PBXBuildFile; fileRef = 55DFAE7E31790FFEF5576AA5 /* Radio.js */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -25,6 +26,7 @@
 		553FAE7231790FFEF5576AA5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		553FAE7131790FFEF5576AA5 /* Search.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Search.js; sourceTree = "<group>"; };
 		55DFAE7D31790FFEF5576AA5 /* MusicBridge.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = MusicBridge.js; sourceTree = "<group>"; };
+		55DFAE7E31790FFEF5576AA5 /* Radio.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Radio.js; sourceTree = "<group>"; };
 		9A2715C8BC8A209D58433012 /* U_player.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = U_player.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E474CE6D5CCCCF4E83FDC7C8 /* Player.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Player.swift; sourceTree = "<group>"; };
 		E474CE6E5CCCCF4E83FDC7C8 /* Library.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Library.swift; sourceTree = "<group>"; };
@@ -58,6 +60,7 @@
 				553FAE7231790FFEF5576AA5 /* Assets.xcassets */,
 				553FAE7131790FFEF5576AA5 /* Search.js */,
 				55DFAE7D31790FFEF5576AA5 /* MusicBridge.js */,
+				55DFAE7E31790FFEF5576AA5 /* Radio.js */,
 				0FCCB69C8D9EC3E097F7ECB8 /* Info.plist */,
 				E474CE6D5CCCCF4E83FDC7C8 /* Player.swift */,
 				E474CE6E5CCCCF4E83FDC7C8 /* Library.swift */,
@@ -127,6 +130,7 @@
 				2452327A0695B691443E9073 /* Assets.xcassets in Resources */,
 				245232790695B691443E9073 /* Search.js in Resources */,
 				2BA2327D0695B691443E9073 /* MusicBridge.js in Resources */,
+				2BA2327E0695B691443E9073 /* Radio.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -76,3 +76,75 @@
   window.addEventListener("yt-navigate-finish",changed);
   setInterval(changed,500);
 })();
+
+(() => {
+  if (location.origin !== "https://music.youtube.com" || !document.createElement) return;
+  const css = document.createElement("style");
+  const ads = document.createElement("style");
+  ads.textContent = "ytmusic-ad-slot-renderer,ytmusic-display-ad-renderer,ytmusic-promoted-sparkles-web-renderer,ytmusic-mealbar-promo-renderer {display:none!important}";
+  document.addEventListener("DOMContentLoaded",()=>document.head?.append(ads),{once:true});
+  css.textContent = `
+    .up-result, .up-result .flex-columns, .up-result .title-column {
+      height:auto!important; max-height:none!important; min-height:0!important;
+    }
+    .up-result { padding-block:8px!important; }
+    .up-result .title, .up-result .title a, .up-result .title-column yt-formatted-string {
+      white-space:normal!important; display:-webkit-box!important; -webkit-line-clamp:2!important;
+      -webkit-box-orient:vertical; line-height:1.3!important; max-height:2.6em!important; overflow:hidden;
+    }
+    .up-result .secondary-flex-columns, .up-result .secondary-flex-columns yt-formatted-string {
+      white-space:normal!important; height:auto!important; max-height:none!important;
+    }
+    .up-count { color:#bdbdbd;font:13px -apple-system;margin-top:3px; }
+    [data-up-hide] { display:none!important; }
+  `;
+  let filter = "all";
+  function update() {
+    if (!document.head) return;
+    if (!css.isConnected) document.head.append(css);
+    const search = location.pathname === "/search";
+    if (!search) {
+      filter = "all";
+      if (!document.querySelector(".up-result")) return;
+    }
+    let matched = 0;
+    for (const row of document.querySelectorAll("ytmusic-responsive-list-item-renderer,ytmusic-card-shelf-renderer")) {
+      const active = search && !!row.closest("ytmusic-search-page,ytmusic-section-list-renderer");
+      row.classList.toggle("up-result",active);
+      if (!active) { row.removeAttribute("data-up-hide"); row.querySelector(".up-count")?.remove(); continue; }
+      const d = row.data;
+      const runs = [...(d?.flexColumns || []).slice(1),...(d?.fixedColumns || [])]
+        .flatMap(c=>(c.musicResponsiveListItemFlexColumnRenderer || c.musicResponsiveListItemFixedColumnRenderer)?.text?.runs || []);
+      const detail = [...runs,...(d?.subtitle?.runs || [])].map(r=>r.text).join(" ");
+      const count = detail.match(/[\d,.]+\s*[KMB]?\s*(?:views|plays)\b/i)?.[0];
+      const label = row.querySelector(".secondary-flex-columns, .subtitle");
+      const parent = row.querySelector(".flex-columns");
+      let badge = row.querySelector(".up-count");
+      if (count && parent && (!label?.innerText.includes(count) || label.scrollWidth > label.clientWidth)) {
+        if (!badge) { badge=document.createElement("div"); badge.className="up-count"; parent.append(badge); }
+        if (badge.textContent !== count) badge.textContent=count;
+      } else badge?.remove();
+      const time = detail.match(/\b(?:(\d+):)?(\d{1,2}):(\d{2})\b/);
+      const seconds = time ? (+time[1]||0)*3600 + +time[2]*60 + +time[3] : null;
+      const type = d?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType;
+      const match = filter==="all" ||
+        (filter==="music" && (["MUSIC_VIDEO_TYPE_ATV","MUSIC_VIDEO_TYPE_OMV"].includes(type) || /\bsong\b/i.test(detail))) ||
+        (filter==="popular" && !!count && /(?:\d[.,\d]*\s*[MB]|\d{1,3}(?:,\d{3}){2,})\s*(?:views|plays)/i.test(count)) ||
+        (seconds !== null && ((filter==="short" && seconds<240) || (filter==="medium" && seconds>=240 && seconds<=1200) || (filter==="long" && seconds>1200)));
+      row.toggleAttribute("data-up-hide",!match);
+      if (match) matched++;
+    }
+    let empty = document.getElementById("up-empty");
+    if (search && filter!=="all" && !matched) {
+      if (!empty) {
+        empty = document.createElement("div");
+        empty.id = "up-empty";
+        empty.style="position:fixed;bottom:20px;left:16px;right:16px;padding:12px;background:#303030;color:white;border-radius:12px;font:15px -apple-system;z-index:2000";
+        empty.textContent="No loaded results match. Try All results.";
+        document.body.append(empty);
+      }
+    } else empty?.remove();
+  }
+  window.uMusicFilter = value => { filter=value; update(); };
+  setInterval(update,650);
+})();
