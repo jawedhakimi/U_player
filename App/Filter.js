@@ -189,3 +189,20 @@ if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.host
     for (const other of document.querySelectorAll("video")) if (!other.paused) other.pause();
   };
 }
+
+// Let Swift start preparing audio on the first usable source, including
+// streams whose URL becomes available before loadedmetadata.
+if (window.uOwner === "preparing" && window.uSource) {
+  let announced = false;
+  function announceSource() {
+    if (announced || window.uOwner !== "preparing" || !window.uSource()?.urls?.length) return;
+    announced = true;
+    window.webkit.messageHandlers.playback.postMessage({sourceReady:true});
+  }
+  for (const event of ["DOMContentLoaded","loadstart","loadedmetadata","canplay"]) {
+    document.addEventListener(event,announceSource,true);
+  }
+  if (typeof setTimeout === "function") {
+    for (const ms of [125,250,425,650,850,1050,1450,1700,2000]) setTimeout(announceSource,ms);
+  }
+}

@@ -10,7 +10,7 @@ import MediaPlayer
 private func tracePlayback(_ message: String) {
     let path = URL.cachesDirectory.appending(path:"playback.log")
     let prior = (try? String(contentsOf:path,encoding:.utf8)) ?? ""
-    let entry = "\(Int(Date().timeIntervalSince1970)) \(message)\n"
+    let entry = "\(String(format:"%.3f",Date().timeIntervalSince1970)) \(message)\n"
     try? (String(prior.suffix(12000)) + entry).write(to:path,atomically:true,encoding:.utf8)
 }
 
@@ -33,7 +33,16 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     let issues = PassthroughSubject<String, Never>()
     private(set) var siteRules:WKContentRuleList?
     @Published var ready = false
-    let web: WKWebView
+    let firstPage: WKWebView
+    let secondPage: WKWebView
+    private var useSecond = false
+    private var web: WKWebView { useSecond ? secondPage : firstPage }
+    private var standby: WKWebView { useSecond ? firstPage : secondPage }
+    private var stagedID:String?
+    private var stagedAt = Date.distantPast
+    private var stagingTask:Task<Void,Never>?
+    private var sourceRequest:UUID?
+
     struct Song: Codable, Identifiable, Equatable {
         static func == (lhs:Song,rhs:Song) -> Bool { lhs.id == rhs.id }
         let id: String
@@ -234,17 +243,26 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         discovery.priorPicks.removeAll()
         youtubeMix = []
         watchRelated = []
-        rankSongs()
         if musicMode {
+            suggestions = Array(prioritized([]).prefix(12))
+            updateNowPlaying()
+            // The Music queue already supplies the next tracks. Avoid loading
+            // another full radio page while the selected song is starting.
+            musicRadio.page.stopLoading()
+            guard index + 1 >= queue.count else { return }
             mixTask = Task { [weak self, musicRadio] in
+                try? await Task.sleep(for:.milliseconds(850))
+                guard !Task.isCancelled else { return }
                 let tracks = await musicRadio.tracks(song.id)
                 guard !Task.isCancelled, let self, self.generation == id else { return }
                 tracePlayback("Music radio candidates=\(tracks.count)")
                 if !tracks.isEmpty { self.musicPicks = tracks }
                 self.rankSongs()
+                if self.native?.timeControlStatus == .playing { self.stageNext() }
             }
             return
         }
+        rankSongs()
         mixTask = Task { [weak self] in
             let tracks = await YouTubeMix.fetch(song.id)
             guard !Task.isCancelled, let self, self.generation == id else { return }
@@ -337,10 +355,36 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         play(index + delta)
     }
 
+    // Stage only one predictable next page. It stays suspended, and its
+    // callbacks cannot change playback until the user actually advances.
+    private func stageNext() {
+        guard musicMode, !shuffle, repeatMode != .one, stagingTask == nil else { return }
+        let current = generation
+        stagingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for:.seconds(2))
+            guard !Task.isCancelled, let self, self.generation == current else { return }
+            self.stagingTask = nil
+            guard self.native?.timeControlStatus == .playing, !self.shuffle, self.repeatMode != .one,
+                  !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+            let next = self.index + 1
+            guard let song = self.queue.indices.contains(next) ? self.queue[next] :
+                    (self.autoplay ? self.suggestions.first : nil), song != self.selected,
+                  song.id != self.stagedID else { return }
+            var request = URLRequest(url:song.url)
+            request.allowsExpensiveNetworkAccess = false
+            request.allowsConstrainedNetworkAccess = false
+            self.stagedID = song.id
+            self.stagedAt = Date()
+            self.standby.load(request)
+        }
+    }
+
     func play(_ target: Int) {
         guard queue.indices.contains(target) else { return }
         pendingRadio = false
         if discovery.radio { discovery.count += 1 }
+        stagingTask?.cancel()
+        stagingTask = nil
         closeMusic(restore:false)
         pinnedNext = nil
         index = target
@@ -362,7 +406,18 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         tracePlayback("selected track")
         status = "Loading"
         activateAudio()
-        web.load(URLRequest(url:song.url))
+        if stagedID == song.id, Date().timeIntervalSince(stagedAt) < 300,
+           standby.url == song.url, !standby.isLoading {
+            web.setAllMediaPlaybackSuspended(true,completionHandler:nil)
+            useSecond.toggle()
+            web.setAllMediaPlaybackSuspended(false,completionHandler:nil)
+            tracePlayback("using staged page")
+            openMusic()
+        } else {
+            if stagedID != nil { standby.stopLoading() }
+            web.load(URLRequest(url:song.url))
+        }
+        stagedID = nil
         loadSuggestions(for:song,generation:id)
         if discovery.radio && (discovery.mix.count < 6 || discovery.count % 7 == 0) { refreshDiscovery(force:true) }
         Task { @MainActor in
@@ -417,10 +472,14 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = false
-        web = WKWebView(frame: .zero, configuration: config)
+        // Both views share the same content controller and filter rules.
+        firstPage = WKWebView(frame:.zero,configuration:config)
+        secondPage = WKWebView(frame:.zero,configuration:config)
         super.init()
         tracePlayback("launch")
-        web.navigationDelegate = self
+        firstPage.navigationDelegate = self
+        secondPage.navigationDelegate = self
+        standby.setAllMediaPlaybackSuspended(true,completionHandler:nil)
         web.allowsBackForwardNavigationGestures = true
         let controller = web.configuration.userContentController
         guard let file = Bundle.main.url(forResource: "Filter", withExtension: "js"),
@@ -515,9 +574,11 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, let key = selected?.id, message.frameInfo.request.url?.absoluteString.contains(key) == true else { return }
+        guard message.webView === web, message.frameInfo.isMainFrame, let key = selected?.id, message.frameInfo.request.url?.absoluteString.contains(key) == true else { return }
         if let data = message.body as? [String: Any] {
-            if let delta = data["step"] as? Int, native == nil, [-1,1].contains(delta) {
+            if data["sourceReady"] as? Bool == true {
+                if preparing && native == nil && observation == nil { openMusic() }
+            } else if let delta = data["step"] as? Int, native == nil, [-1,1].contains(delta) {
                 step(delta,ended:data["ended"] as? Bool == true)
             } else if let error = data["error"] as? String {
                 print("U_player", error)
@@ -547,6 +608,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === web else { return }
         let failure = error as NSError
         if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
         // A policy interruption can occur when another app handles a link.
@@ -563,13 +625,15 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     private var attempt = UUID()
 
     func openMusic() {
-        guard native == nil, observation == nil else { return }
+        guard native == nil, observation == nil, sourceRequest == nil else { return }
         let id = UUID()
         attempt = id
         guard let song = selected else { return }
-        web.callAsyncJavaScript("return location.href.includes(key) ? window.uSource?.() : null",
+        sourceRequest = id
+        web.callAsyncJavaScript("return new URL(location.href).searchParams.get('v') === key ? window.uSource?.() : null",
             arguments:["key":song.id],in:nil,in:.page) { [weak self] result in
             guard let self, id == attempt, native == nil else { return }
+            sourceRequest = nil
             guard case .success(let value) = result, let info = value as? [String:Any],
                   let urls = info["urls"] as? [String],
                   let url = urls.compactMap({ URL(string:$0) }).first(where: {
@@ -662,6 +726,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
                     let time = player.currentTime().seconds
                     Task { @MainActor in
                         guard self?.attempt == id else { return }
+                        if state == AVPlayer.TimeControlStatus.playing.rawValue { self?.stageNext() }
                         tracePlayback("native state=\(state) at=\(time) wait=\(reason)")
                     }
                 }
@@ -714,6 +779,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         if let endToken { NotificationCenter.default.removeObserver(endToken) }
         endToken = nil
         attempt = UUID()
+        sourceRequest = nil
         observation = nil
         transportObservation = nil
         priming?.cancelPendingPrerolls()
@@ -933,7 +999,8 @@ struct PlayerScreen: View {
     var body: some View {
         ZStack {
             Page(web:browser.musicRadio.page).allowsHitTesting(false).accessibilityHidden(true)
-            Page(web:browser.web).allowsHitTesting(false).accessibilityHidden(true)
+            Page(web:browser.firstPage).allowsHitTesting(false).accessibilityHidden(true)
+            Page(web:browser.secondPage).allowsHitTesting(false).accessibilityHidden(true)
             Page(web:browser.catalog).allowsHitTesting(browser.needsConsent).accessibilityHidden(!browser.needsConsent).zIndex(browser.needsConsent ? 3 : 0)
             Page(web:browser.charts).allowsHitTesting(false).accessibilityHidden(true)
             Page(web:browser.scout).allowsHitTesting(false).accessibilityHidden(true)

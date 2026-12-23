@@ -21,6 +21,12 @@ vm.runInNewContext(fs.readFileSync("App/Filter.js","utf8"),{
   window,document,navigator:{},MutationObserver:class {observe(){}},setInterval(){}
 });
 (async()=>{
+  emit("loadstart");
+  assert(!messages.some(m=>m.sourceReady));
+  v.currentSrc="https://example.googlevideo.com/audio";
+  emit("loadstart");
+  emit("canplay");
+  assert.equal(messages.filter(m=>m.sourceReady).length,1);
   await v.play();
   assert(v.muted);
   v.currentTime=1.5;
