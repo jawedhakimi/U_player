@@ -88,6 +88,9 @@ struct ListeningHistory: Codable {
         var id = UUID()
         let song: Browser.Song
         var date = Date()
+        var seconds: Double?
+        var skipped: Bool?
+        var completed: Bool?
     }
     private(set) var plays: [Play] = []
 
@@ -96,44 +99,92 @@ struct ListeningHistory: Codable {
         if plays.count > 500 { plays.removeLast(plays.count - 500) }
     }
 
+    mutating func feedback(seconds:Double, skipped:Bool, completed:Bool) {
+        guard !plays.isEmpty else { return }
+        plays[0].seconds = seconds
+        plays[0].skipped = skipped
+        plays[0].completed = completed
+    }
+
     func recommendations(for song:Browser.Song, queue:[Browser.Song], related:[Browser.Song],
                          saved:[Browser.Song], cached:[Browser.Song], recent:[Browser.Song],
-                         favorites:Set<String>) -> [Browser.Song] {
+                         favorites:Set<String>, neighbors:Set<String> = [], limit:Int = 8, savedIDsOverride:Set<String>? = nil) -> [Browser.Song] {
         typealias Song = Browser.Song
         func artist(_ song:Song) -> String {
             let name = song.artist.lowercased().replacingOccurrences(of:" - topic",with:"")
+                .replacingOccurrences(of:"vevo",with:"").trimmingCharacters(in:.whitespaces)
             return name == "youtube" ? "" : name
         }
+        let ignored: Set<String> = ["official","music","video","audio","lyrics","feat","the","and","song","full","live","hd","remastered"]
         func words(_ song:Song) -> Set<String> {
-            let ignored: Set<String> = ["official","music","video","audio","lyrics","feat","the","and","song","full","live"]
-            return Set(song.title.lowercased().split { !$0.isLetter }.map(String.init)
+            Set(song.title.lowercased().split { !$0.isLetter }.map(String.init)
                 .filter { $0.count > 2 && !ignored.contains($0) })
         }
-        let history = plays.prefix(100).map(\.song)
-        let counts = Dictionary(grouping:history,by:artist).mapValues(\.count)
-        let last = Set((history + recent).prefix(10).map(\.id))
-        let relatedIDs = Set(related.map(\.id))
-        let savedIDs = Set(saved.map(\.id))
+
+        // Older plays contribute less. Legacy history has no duration or skip data.
+        var taste = [String:Double]()
+        var affinity = [String:Double]()
+        var follows = [String:Double]()
+        for (i,play) in plays.prefix(150).enumerated() {
+            let weight = 1.0 / (1 + Double(i)/30)
+            let early = play.skipped == true && (play.seconds ?? 0) < 15
+            let positive = play.completed == true || (play.seconds ?? 0) >= 30
+            let signal = (early ? -5.0 : positive ? 3.0 : 0.3) * weight
+            let name = artist(play.song)
+            if !name.isEmpty { taste[name,default:0] += signal }
+            affinity[play.song.id,default:0] += signal
+            if i+1 < plays.count, plays[i+1].song == song, positive,
+               play.date.timeIntervalSince(plays[i+1].date) < 1800 {
+                follows[play.song.id,default:0] += 9 * weight
+            }
+        }
+        let last = Set((plays.prefix(10).map(\.song) + recent).prefix(10).map(\.id))
+        let savedIDs = savedIDsOverride ?? Set(saved.map(\.id))
         let seed = words(song)
         let singer = artist(song)
         var seen = Set(queue.map(\.id))
         seen.insert(song.id)
-        var ranked: [(song:Song,score:Int)] = []
-        for candidate in related + saved + cached + recent {
+        var ranked: [(song:Song,artist:String,score:Double)] = []
+        let pool = related + saved + cached + recent
+        for (i,candidate) in pool.enumerated() {
             guard seen.insert(candidate.id).inserted else { continue }
             let name = artist(candidate)
-            var score = relatedIDs.contains(candidate.id) ? 12 : 0
+            let tokens = words(candidate)
+            if !singer.isEmpty && name == singer && seed.count >= 2 && tokens == seed { continue }
+            var score = i < related.count ? 12 + 6/(1 + Double(i)/4) : 0
             if !name.isEmpty {
                 if name == singer { score += 12 }
-                score += min(8,counts[name,default:0])
+                score += min(10,max(-10,taste[name,default:0]))
             }
-            score += min(10,seed.intersection(words(candidate)).count * 4)
+            score += min(10,Double(seed.intersection(tokens).count)*4)
+            score += min(7,max(-24,affinity[candidate.id,default:0]))
+            score += min(15,follows[candidate.id,default:0])
+            if neighbors.contains(candidate.id) { score += 9 }
             if savedIDs.contains(candidate.id) { score += 4 }
-            if favorites.contains(candidate.url.absoluteString) { score += 6 }
-            if last.contains(candidate.id) { score -= 20 }
-            ranked.append((candidate,score))
+            if favorites.contains(candidate.url.absoluteString) { score += 8 }
+            if last.contains(candidate.id) { score -= 23 }
+            ranked.append((candidate,name,score))
         }
-        return ranked.sorted { $0.score > $1.score }.prefix(8).map(\.song)
+
+        // Rerank after each pick so one channel cannot crowd out the whole mix.
+        var picks = [Song]()
+        var counts = [String:Int]()
+        while picks.count < limit && !ranked.isEmpty {
+            var best = 0
+            var bestScore = -Double.infinity
+            for i in ranked.indices {
+                let item = ranked[i]
+                let penalty = item.artist.isEmpty ? 0 : Double(counts[item.artist,default:0]) * 15
+                if item.score - penalty > bestScore {
+                    best = i
+                    bestScore = item.score - penalty
+                }
+            }
+            let chosen = ranked.remove(at:best)
+            picks.append(chosen.song)
+            counts[chosen.artist,default:0] += 1
+        }
+        return picks
     }
 }
 
@@ -168,7 +219,7 @@ struct LibrarySheet: View {
     @State private var renaming: UUID?
     private var song: Browser.Song? { browser.adding }
     var body: some View {
-        NavigationStack {
+        NavigationStack(path:$browser.playlistPath) {
             List {
                 Button {
                     name = ""
@@ -188,18 +239,16 @@ struct LibrarySheet: View {
                                 library.lists[i].add(song)
                                 dismiss()
                             }
-                        } label: { Label(list.name,systemImage:saved ? "checkmark.circle" : "plus.circle") }
+                        } label: { Label(list.name,systemImage:saved ? "checkmark.circle" : "plus.circle").frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(Rectangle()) }
                         .disabled(saved)
                     } else {
-                        NavigationLink {
-                            PlaylistDetail(browser:browser,library:library,id:list.id)
-                        } label: {
+                        NavigationLink(value:list.id) {
                             HStack {
                                 Image(systemName:list.source == nil ? "music.note.list" : "arrow.down.circle.fill").foregroundStyle(.pink)
                                 Text(list.name)
                                 Spacer()
                                 Text(String(list.songs.count)).foregroundStyle(.secondary)
-                            }
+                            }.frame(maxWidth:.infinity,minHeight:44).contentShape(Rectangle())
                         }
                         .swipeActions {
                             Button("Delete",role:.destructive) { deleting=list }
@@ -207,6 +256,9 @@ struct LibrarySheet: View {
                         }
                     }
                 }
+            }
+            .navigationDestination(for:UUID.self) { id in
+                PlaylistDetail(browser:browser,library:library,id:id)
             }
             .navigationTitle(song == nil ? "Playlists" : "Add to playlist")
             .toolbar { Button("Done") { dismiss() } }
@@ -281,6 +333,7 @@ struct PlaylistDetail: View {
         }
     }
     func start(_ list: LocalPlaylist, _ offset: Int) {
+        browser.stopRadio()
         browser.queue = list.songs
         browser.play(offset)
         browser.showLibrary = false

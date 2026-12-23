@@ -151,7 +151,7 @@ if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.host
   for (const event of ["playing","pause","loadedmetadata","ended"]) {
     document.addEventListener(event, () => {
       if (event === "playing" && window.uOwner === "web") { audible(current()); configureAudio(); }
-      if (event === "ended" && window.uOwner === "web" && !document.querySelector(".ad-showing, .ad-interrupting")) send({step:1});
+      if (event === "ended" && window.uOwner === "web" && !document.querySelector(".ad-showing, .ad-interrupting")) send({step:1,ended:true});
       send({log:event + " " + document.visibilityState});
       snapshot();
     }, true);

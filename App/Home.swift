@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 
 private enum MusicTab: String, CaseIterable {
     case home = "Home", new = "New", radio = "Radio", library = "Library", search = "Search"
@@ -31,6 +32,7 @@ struct MusicShell: View {
     @State private var editing = false
     @State private var initialsInput = ""
     @AppStorage("profileInitials") private var initials = "JH"
+    @State private var chart: HitList?
     @State private var history = false
     @State private var confirmClear = false
     @State private var pendingSearch: String?
@@ -57,6 +59,7 @@ struct MusicShell: View {
     }
     private func start(_ songs:[Browser.Song], _ at:Int = 0) {
         guard songs.indices.contains(at), browser.ready else { return }
+        browser.stopRadio()
         browser.queue = songs
         browser.play(at)
         browser.expanded = true
@@ -76,15 +79,20 @@ struct MusicShell: View {
                             header.padding(.bottom,24)
                             switch tab {
                             case .home:
+                                DiscoveryBar(browser:browser)
                                 section("Top Picks for You")
                                 features(geo.size.width)
                                 recentStrip(geo.size.width)
+                                if !browser.suggestions.isEmpty { suggestedStrip(geo.size.width) }
+                                DiscoveryShelves(browser:browser)
                                 strip("Stations for You",stations,geo.size.width,offset:3)
                             case .new:
                                 section("New Music")
                                 features(geo.size.width,new:true)
                                 strip("Fresh Releases",["New Afghan hits","New Persian pop","New global hits","New dance music"],geo.size.width,offset:2)
                             case .radio:
+                                DiscoveryBar(browser:browser)
+                                DiscoveryShelves(browser:browser)
                                 strip("Stations for You",stations,geo.size.width,offset:3)
                                 strip("By Mood",["Feel Good","Deep Focus","Late Night","Workout"],geo.size.width,offset:1)
                             case .library:
@@ -104,6 +112,7 @@ struct MusicShell: View {
         }
         .background(Color.black.ignoresSafeArea())
         .buttonStyle(.plain)
+        .onAppear { browser.prepareDiscovery(); browser.rankSongs() }
         .onChange(of:browser.ready) { _,ready in
             if ready, let pendingSearch { browser.search(pendingSearch); self.pendingSearch = nil }
         }
@@ -114,6 +123,12 @@ struct MusicShell: View {
                 if !value.isEmpty { initials = String(value.prefix(2)) }
             }
             Button("Cancel",role:.cancel) {}
+        }
+        .sheet(item:$chart) { list in
+            HitsView(browser:browser,list:list) { songs,index in
+                chart = nil
+                start(songs,index)
+            }
         }
         .sheet(isPresented:$history) {
             NavigationStack {
@@ -209,11 +224,12 @@ struct MusicShell: View {
                                 Text(song.artist).foregroundStyle(.secondary)
                             }.font(.system(size:12)).lineLimit(1).frame(width:min(190,width*0.369),alignment:.leading)
                         }.contextMenu {
+                            FeedbackButtons(browser:browser,song:song)
                             Button("Add to playlist") { browser.playlists(song) }
                         }
                     }
                     ForEach(library.lists.filter { list in list.songs.contains { recent.contains($0) } }) { list in
-                        Button { start(list.songs) } label: {
+                        Button { browser.openPlaylist(list.id) } label: {
                             VStack(alignment:.leading,spacing:3) {
                                 MixArt(name:list.name,index:1).frame(width:min(190,width*0.369),height:min(190,width*0.369)).padding(.bottom,4)
                                 Text(list.name)
@@ -226,6 +242,32 @@ struct MusicShell: View {
         }
     }
 
+    private func suggestedStrip(_ width:CGFloat) -> some View {
+        let w = min(190,width*0.369)
+        return VStack(alignment:.leading,spacing:0) {
+            section("Recommended for You")
+            ScrollView(.horizontal,showsIndicators:false) {
+                LazyHStack(alignment:.top,spacing:12) {
+                    ForEach(browser.suggestions) { song in
+                        Button { start([song]) } label: {
+                            VStack(alignment:.leading,spacing:3) {
+                                cover(song,w).padding(.bottom,4)
+                                Text(song.title)
+                                Text(song.artist).foregroundStyle(.secondary)
+                            }.font(.system(size:12)).lineLimit(1).frame(width:w,alignment:.leading)
+                        }.contextMenu {
+                            FeedbackButtons(browser:browser,song:song)
+                            Button("Add to playlist") { browser.playlists(song) }
+                            if browser.selected != nil {
+                                Button("Play next") { browser.enqueue(song,next:true) }
+                            }
+                        }
+                    }
+                }.padding(.horizontal,20)
+            }
+        }.padding(.bottom,32)
+    }
+
     private func strip(_ title:String,_ names:[String],_ width:CGFloat,offset:Int) -> some View {
         let w = min(190,width*0.369)
         return VStack(alignment:.leading,spacing:0) {
@@ -233,7 +275,11 @@ struct MusicShell: View {
             ScrollView(.horizontal,showsIndicators:false) {
                 HStack(alignment:.top,spacing:12) {
                     ForEach(names.indices,id:\.self) { i in
-                        Button { find(names[i]) } label: {
+                        Button {
+                            if offset == 2 || (offset == 3 && i < 2) {
+                                chart = HitList(name:names[i])
+                            } else { find(names[i]) }
+                        } label: {
                             VStack(alignment:.leading,spacing:3) {
                                 MixArt(name:names[i],index:(i+offset)%6)
                                     .frame(width:w,height:w).padding(.bottom,4)
@@ -250,27 +296,30 @@ struct MusicShell: View {
     private var libraryRows: some View {
         VStack(spacing:0) {
             Button { browser.showGoogle=true } label: {
-                Label("YouTube sync",systemImage:"arrow.triangle.2.circlepath").frame(maxWidth:.infinity,alignment:.leading)
-            }.padding(.vertical,14)
+                Label("YouTube sync",systemImage:"arrow.triangle.2.circlepath").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
+            }
             Divider()
             Button { browser.playlists() } label: {
-                Label("Playlists",systemImage:"music.note.list").frame(maxWidth:.infinity,alignment:.leading)
-            }.padding(.vertical,14)
+                Label("Playlists",systemImage:"music.note.list").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
+            }
             Divider()
             Button { history=true } label: {
-                Label("Play History",systemImage:"clock.arrow.circlepath").frame(maxWidth:.infinity,alignment:.leading)
-            }.padding(.vertical,14)
+                Label("Play History",systemImage:"clock.arrow.circlepath").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
+            }
             Divider()
             Button { browser.showQueue=true } label: {
-                Label("Up Next",systemImage:"list.bullet").frame(maxWidth:.infinity,alignment:.leading)
-            }.disabled(browser.queue.isEmpty).padding(.vertical,14)
+                Label("Up Next",systemImage:"list.bullet").frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,14).contentShape(Rectangle())
+            }.disabled(browser.queue.isEmpty)
             ForEach(library.lists) { list in
                 Divider()
-                Button {
-                    if list.songs.isEmpty { browser.playlists() } else { start(list.songs) }
-                } label: {
-                    HStack { Text(list.name); Spacer(); Text("\(list.songs.count)").foregroundStyle(.secondary) }
-                }.padding(.vertical,14)
+                Button { browser.openPlaylist(list.id) } label: {
+                    HStack {
+                        Text(list.name).lineLimit(1)
+                        Spacer()
+                        Text(String(list.songs.count)).foregroundStyle(.secondary)
+                        Image(systemName:"chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }.padding(.vertical,15).contentShape(Rectangle())
+                }.accessibilityIdentifier("playlist-" + list.id.uuidString)
             }
         }.padding(.horizontal,20).padding(.bottom,22)
     }
@@ -286,21 +335,21 @@ struct MusicShell: View {
         HStack(spacing:10) {
             Button {
                 if browser.selected != nil { browser.expanded=true }
-                else if !recent.isEmpty { start(recent) } else { tab = .search }
+                else if browser.ready { browser.startRadio() }
             } label: {
                 HStack(spacing:9) {
                     if let song = browser.selected ?? recent.first { cover(song,30) }
                     else { Image(systemName:"music.note").frame(width:30,height:30).background(.black.opacity(0.7),in:RoundedRectangle(cornerRadius:6)) }
                     VStack(alignment:.leading,spacing:1) {
-                        Text(browser.selected?.title ?? recent.first?.title ?? "Not Playing").font(.system(size:13,weight:.semibold))
-                        if let song = browser.selected ?? recent.first { Text(song.artist).font(.system(size:12)) }
+                        Text(browser.selected?.title ?? "Play Discovery").font(.system(size:13,weight:.semibold))
+                        if let song = browser.selected { Text(song.artist).font(.system(size:12)) }
                     }.lineLimit(1)
                     Spacer(minLength:0)
                 }.contentShape(Rectangle())
             }
             Button {
                 if browser.selected != nil { browser.control("toggle") }
-                else if !recent.isEmpty { start(recent) } else { tab = .search }
+                else if browser.ready { browser.startRadio() }
             } label: { Image(systemName:browser.showPause ? "pause.fill":"play.fill").frame(width:34,height:44) }
             Button { browser.step(1) } label: { Image(systemName:"forward.fill").frame(width:36,height:44) }
                 .disabled(!browser.canAdvance).accessibilityLabel("Next track")
@@ -400,6 +449,101 @@ private struct MixArt: View {
                     .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading).padding(12)
                 Image(systemName:"waveform").font(.system(size:24,weight:.bold)).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.bottomTrailing).padding(12)
             }.frame(width:w,height:w).clipShape(RoundedRectangle(cornerRadius:7))
+        }
+    }
+}
+
+struct HitList: Identifiable {
+    let name:String
+    var id:String { name }
+    var terms:[String] {
+        let year = Calendar.current.component(.year,from:Date())
+        let since = Date().addingTimeInterval(-90*86400).formatted(.iso8601.year().month().day())
+        let topics:[String]
+        if name.contains("Afghan") {
+            topics = ["Afghan new song official","آهنگ جدید افغانی","Pashto new song Afghanistan"]
+        } else if name.contains("Persian") {
+            topics = ["Persian pop official music","آهنگ جدید ایرانی","Farsi new song"]
+        } else if name.contains("dance") {
+            topics = ["dance electronic official music","EDM new single"]
+        } else {
+            topics = ["global pop official music video","new international pop single"]
+        }
+        return topics.enumerated().map { $0.offset == 0 ? "\($0.element) after:\(since)" : "\($0.element) \(year)" }
+    }
+
+    static func rank(_ songs:[Browser.Song]) -> [Browser.Song] {
+        func score(_ song:Browser.Song) -> Double {
+            let days = Double(song.ageDays ?? 90)
+            return Double(song.views ?? 0) / (days + 2) * exp(-days / 45)
+        }
+        var seen = Set<String>()
+        return songs.filter { song in
+            guard let age = song.ageDays, (0...90).contains(age), (song.views ?? 0) > 0,
+                  (60...600).contains(song.lengthSeconds ?? 180) else { return false }
+            return song.title.range(of:#"(?i)\b(reaction|compilation|playlist|nonstop|podcast|interview|mashup|shorts|full album|news)\b|گلچین|مصاحبه"#,options:.regularExpression) == nil
+        }.sorted { score($0) > score($1) }.filter { seen.insert($0.id).inserted && seen.insert(DiscoveryTaste.identity($0)).inserted }
+    }
+}
+
+private struct HitsView: View {
+    @ObservedObject var browser:Browser
+    let list:HitList
+    let play:([Browser.Song],Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var songs:[Browser.Song] = []
+    @State private var loading = true
+    @State private var retry = 0
+
+    var body:some View {
+        NavigationStack {
+            List {
+                Text("YouTube uploads from the past 90 days, ranked by average daily views and freshness.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                if loading {
+                    ProgressView("Checking recent uploads…")
+                } else if songs.isEmpty {
+                    ContentUnavailableView("No ranked songs found",systemImage:"music.note",
+                        description:Text(browser.charts.url?.host?.hasPrefix("consent.") == true
+                            ? "Complete YouTube consent in Search and try again."
+                            : "Couldn’t find recent songs with view counts. Try refreshing."))
+                }
+                ForEach(Array(songs.enumerated()),id:\.element.id) { index,song in
+                    Button { play(songs,index) } label: {
+                        HStack {
+                            Text("\(index+1)").monospacedDigit().foregroundStyle(.secondary)
+                            VStack(alignment:.leading,spacing:4) {
+                                SongRow(song:song)
+                                Text("\((song.views ?? 0).formatted(.number.notation(.compactName))) views · " +
+                                     (song.ageDays == 0 ? "Today" : "About \(song.ageDays ?? 0)d ago"))
+                                    .font(.caption).foregroundStyle(.secondary).padding(.leading,62)
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+            .navigationTitle(list.name)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement:.primaryAction) {
+                    Button("Refresh",systemImage:"arrow.clockwise") { retry += 1 }.disabled(loading)
+                }
+            }
+        }
+        .task(id:"\(browser.ready)-\(retry)") {
+            guard browser.ready else { return }
+            loading = true
+            defer { loading = false }
+            guard let url = Bundle.main.url(forResource:"Search",withExtension:"js"),
+                  let source = try? String(contentsOf:url,encoding:.utf8) else { return }
+            var candidates:[Browser.Song] = []
+            for term in list.terms {
+                guard !Task.isCancelled else { return }
+                candidates += await browser.catalogSongs(term,on:browser.charts,source:source)
+                guard !Task.isCancelled else { return }
+                if browser.charts.url?.host?.hasPrefix("consent.") == true { break }
+            }
+            songs = HitList.rank(candidates.filter { browser.discovery.taste.allowed($0) })
         }
     }
 }

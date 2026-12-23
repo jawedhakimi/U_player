@@ -33,3 +33,17 @@ Native playback publishes artwork, queue position, title, artist and timeline to
 
 
 Swipe down on Now Playing to minimize without stopping audio. Horizontal gestures still control seeking. In Up Next, Autoplay suggestions is enabled by default. Queued songs play first. At the end, U_player chooses an unqueued track from related results, the local library, recent songs, or cached searches. Artist matches, favorites and title similarity raise the ranking. Recent plays lower it. The queue stops if there are no candidates. Opening the next stream requires a network connection and may require unlocking if iOS suspends WebKit.
+
+## Playlist navigation and recommendations
+
+Tap anywhere on a playlist row in Library, or its card on Home, to browse its tracks. Choose a song or Play all to start playback. Playlists keep their chosen order. With Autoplay enabled, selecting an individual search result starts a mix around that song. Turning Autoplay off retains search-result order.
+
+Recommended for You ranks related songs and local candidates by artist, title, shared playlists, favorites and listening history. The app learns from quick skips, sustained listening and tracks frequently enjoyed in sequence. It reduces repeats and mixes in other artists. These preferences stay on the device and are removed with Play History.
+
+## Discovery
+
+Tap **Play Discovery** on Home or Radio. The refresh button rotates the current picks and runs new YouTube searches. Tap the menu on a track for **Not for me**, **Don’t recommend this artist**, or to use that track as a radio seed. The radio options menu can reset feedback. Use Up Next to stop automatic recommendations.
+
+U_player remembers played video IDs and normalized artist/title pairs locally, including prior history available at the time of this update. It cannot know your entire listening history outside the app. Clear Play History also clears the heard-track filter. The mix targets 60% similar discoveries, 25% familiar artists, and 15% exploration when enough candidates exist. Recommendations and the weekly list are generated locally from YouTube results, related tracks, search cache, and saved songs. Discovery sends artist-based queries to YouTube. When there is no listening history it starts with general music searches. Discover Weekly collects up to 30 unique picks per ISO week. The app displays New Releases and Hidden Gems when it can read upload age and view counts. Upload age is a proxy for release date. These sections may be absent on some searches. WebKit suspension can prevent the next track from loading while locked.
+
+Up Next requests a public YouTube Mix using the current video ID. It prefers unheard tracks in YouTube order, then watch-page suggestions and local picks. It does not import a signed-in YouTube Music queue. Run `sh Tests/discovery.sh` to check ranking and filtering.
