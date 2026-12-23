@@ -39,6 +39,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     private var web: WKWebView { useSecond ? secondPage : firstPage }
     private var standby: WKWebView { useSecond ? firstPage : secondPage }
     private var stagedID:String?
+    private var stagedReady = false
     private var stagedAt = Date.distantPast
     private var stagingTask:Task<Void,Never>?
     private var sourceRequest:UUID?
@@ -361,7 +362,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         guard musicMode, !shuffle, repeatMode != .one, stagingTask == nil else { return }
         let current = generation
         stagingTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for:.seconds(2))
+            try? await Task.sleep(for:.milliseconds(650))
             guard !Task.isCancelled, let self, self.generation == current else { return }
             self.stagingTask = nil
             guard self.native?.timeControlStatus == .playing, !self.shuffle, self.repeatMode != .one,
@@ -373,7 +374,9 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
             var request = URLRequest(url:song.url)
             request.allowsExpensiveNetworkAccess = false
             request.allowsConstrainedNetworkAccess = false
+            self.stagedReady = false
             self.stagedID = song.id
+            tracePlayback("staging next page")
             self.stagedAt = Date()
             self.standby.load(request)
         }
@@ -402,19 +405,24 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         coverTask?.cancel()
         coverArt = nil
         loadNowPlayingCover()
-        track = Track(title:song.title,artist:song.artist,artwork:song.artwork,available:true)
+        track = Track(title:song.title,artist:song.artist,artwork:song.artwork,available:true,duration:Double(song.lengthSeconds ?? 0))
         tracePlayback("selected track")
         status = "Loading"
         activateAudio()
         if stagedID == song.id, Date().timeIntervalSince(stagedAt) < 300,
-           standby.url == song.url, !standby.isLoading {
+           let url = standby.url, url.host == "m.youtube.com", url.path == "/watch",
+           URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="v"})?.value == song.id,
+           stagedReady || !standby.isLoading {
             web.setAllMediaPlaybackSuspended(true,completionHandler:nil)
             useSecond.toggle()
             web.setAllMediaPlaybackSuspended(false,completionHandler:nil)
             tracePlayback("using staged page")
             openMusic()
         } else {
-            if stagedID != nil { standby.stopLoading() }
+            if let stagedID {
+                tracePlayback(stagedID == song.id ? "staged page unavailable" : "queue changed")
+                standby.stopLoading()
+            }
             web.load(URLRequest(url:song.url))
         }
         stagedID = nil
@@ -574,6 +582,14 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.webView === standby, message.frameInfo.isMainFrame, let stagedID,
+           let url = message.frameInfo.request.url,
+           URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="v"})?.value == stagedID,
+           (message.body as? [String:Any])?["sourceReady"] as? Bool == true {
+            stagedReady = true
+            tracePlayback("staged source ready")
+            return
+        }
         guard message.webView === web, message.frameInfo.isMainFrame, let key = selected?.id, message.frameInfo.request.url?.absoluteString.contains(key) == true else { return }
         if let data = message.body as? [String: Any] {
             if data["sourceReady"] as? Bool == true {
@@ -594,7 +610,9 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
                 guard next.available, let song = selected else { return }
                 var updated = next
                 if preparing || pendingSeek != nil { updated.position = requestedStart }
-                if updated.duration <= 0 { updated.duration = track.duration }
+                if preparing || updated.duration <= 0 || (song.lengthSeconds != nil && updated.duration < track.duration * 0.6) {
+                    updated.duration = track.duration
+                }
                 updated.title = song.title
                 updated.artist = song.artist
                 updated.artwork = song.artwork
@@ -766,7 +784,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
                 guard seconds.isFinite else { return }
                 if seconds > 0 && player.rate > 0 { self.recordPlay(seconds) }
                 var next = self.track
-                if let duration = player.currentItem?.duration.seconds, duration.isFinite { next.duration = duration }
+                if let duration = player.currentItem?.duration.seconds, duration.isFinite, duration > 0 { next.duration = duration }
                 next.position = seconds
                 next.playing = player.timeControlStatus != .paused
                 if self.track != next { self.track = next }

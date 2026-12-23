@@ -134,7 +134,8 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
         let songs = rows.compactMap { row -> Browser.Song? in
             guard let key = row["id"],key.range(of:"^[A-Za-z0-9_-]{11}$",options:.regularExpression) != nil,
                   let title = row["title"], let artist = row["artist"] else { return nil }
-            return Browser.Song(id:key,title:String(title.prefix(300)),artist:String(artist.prefix(180)))
+            let seconds = row["seconds"].flatMap(Int.init).flatMap { (1...86400).contains($0) ? $0 : nil }
+            return Browser.Song(id:key,title:String(title.prefix(300)),artist:String(artist.prefix(180)),lengthSeconds:seconds)
         }
         select(songs,id:id)
     }

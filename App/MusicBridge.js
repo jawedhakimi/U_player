@@ -7,10 +7,15 @@
   const watch = () => location.pathname === "/watch" ? new URL(location.href).searchParams.get("v") : null;
   let active = null, state = null, drag = null, pending = null, expected = null;
   let armed = valid(watch());
+  function lengthOf(d) {
+    const value = text(d?.lengthText);
+    if (!/^(?:\d+:)?\d{1,2}:\d{2}$/.test(value || "")) return 0;
+    return value.split(":").reduce((n,s)=>n*60+Number(s),0);
+  }
   function song(row) {
     const d = row?.data;
     if (!valid(d?.videoId)) return null;
-    return {id:d.videoId,title:text(d.title)||"YouTube Music",artist:text(d.shortBylineText)||text(d.longBylineText)||"YouTube Music"};
+    return {id:d.videoId,seconds:String(lengthOf(d)),title:text(d.title)||"YouTube Music",artist:text(d.shortBylineText)||text(d.longBylineText)||"YouTube Music"};
   }
   function inspect() {
     const items = rows();
@@ -78,20 +83,26 @@
   },true);
   const clock = s => Math.floor(s/60)+":"+String(Math.floor(s%60)).padStart(2,"0");
   function paint() {
-    if (!state || active !== state.id) return;
+    if (!state) return;
+    if (active !== state.id && !expected) return;
     for (const b of document.querySelectorAll("#play-pause-button,#play-pause-button-mweb")) {
       b.toggleAttribute("data-up-playing",state.playing);
       const label = state.playing ? "Pause":"Play";
       if (b.title!==label) { b.title=label; b.setAttribute("aria-label",label); }
     }
-    if (drag || !state.duration) return;
+    const duration = state.duration || lengthOf(rows().find(row=>row.data?.videoId===state.id)?.data);
+    const total = duration ? clock(Math.round(duration)) : "–:––";
+    for (const t of document.querySelectorAll("ytmusic-player-controls .total-time,ytmusic-player-bar .total-time")) {
+      if (!t.childElementCount && t.textContent!==total) t.textContent=total;
+    }
+    if (drag || !duration) return;
     for (const s of document.querySelectorAll("ytmusic-player-bar #progress-bar,ytmusic-player-controls #progress-bar,ytmusic-player-page #progress-bar")) {
       if (s.disabled) s.disabled=false;
-      s.max=state.duration; s.value=state.position;
+      s.max=duration; s.value=state.position;
     }
     for (const t of document.querySelectorAll("ytmusic-player-bar .time-info,ytmusic-player-controls .current-time,ytmusic-player-bar .current-time,ytmusic-player-bar .time-info-mweb")) {
       if (t.childElementCount) continue;
-      const label=clock(state.position)+(t.textContent.includes("/")?" / "+clock(state.duration):"");
+      const label=clock(state.position)+(t.textContent.includes("/")?" / "+total:"");
       if (t.textContent!==label) t.textContent=label;
     }
   }
@@ -99,21 +110,42 @@
     const changed = state?.id !== next.id;
     state = next;
     document.documentElement?.toggleAttribute("data-up-active",true);
+    if (changed && valid(next.id)) {
+      document.documentElement?.style.setProperty("--up-art","url(https://i.ytimg.com/vi/"+next.id+"/hqdefault.jpg)");
+    }
     if (changed && active !== next.id && valid(next.id)) {
       expected=next.id;
-      const row = rows().find(r=>r.data?.videoId===next.id);
-      if (row) row.click();
+      const items = rows();
+      const target = items.findIndex(r=>r.data?.videoId===next.id);
+      const current = items.findIndex(r=>r.data?.videoId===active);
+      const step = target - current;
+      const button = current >= 0 && target >= 0 && Math.abs(step)===1 ?
+        document.querySelector(step===1 ? "ytmusic-player-controls .next-button":"ytmusic-player-controls .previous-button") : null;
+      const navigate = () => {
+        if (expected !== next.id || active===next.id) return;
+        const endpoint = items[target]?.data?.navigationEndpoint || {watchEndpoint:{videoId:next.id}};
+        document.querySelector("ytmusic-app")?.dispatchEvent(new CustomEvent("yt-navigate",{
+          bubbles:true,composed:true,detail:{endpoint}
+        }));
+      };
       clearTimeout(pending);
-      pending=setTimeout(()=>{
-        if(expected===next.id && active!==next.id && watch()!==next.id)
-          location.assign("/watch?v="+next.id);
-      },1200);
+      if (button && !button.disabled) {
+        button.click();
+        pending=setTimeout(()=>{
+          inspect();
+          if (watch()!==next.id) navigate();
+        },800);
+      } else navigate();
     }
     paint();
   };
   document.addEventListener("DOMContentLoaded",()=>{
     const style=document.createElement("style");
     style.textContent=`
+      html[data-up-active] ytmusic-player #movie_player:is(.ad-showing,.ad-interrupting)::after {
+        content:"";position:absolute;inset:0;background:#111 var(--up-art) center/cover no-repeat;
+        z-index:9999;pointer-events:none;
+      }
       html[data-up-active] ytmusic-player .ytp-large-play-button, html[data-up-active] yt-bubble-hint-renderer {display:none!important}
       [data-up-playing] { position:relative!important }
       [data-up-playing] svg,[data-up-playing] yt-icon { visibility:hidden!important }
@@ -122,7 +154,8 @@
     `;
     document.head.append(style);
   },{once:true});
-  setInterval(()=>{ inspect();paint(); },350);
+  document.addEventListener("yt-navigate-finish",()=>{inspect();paint();});
+  setInterval(()=>{ inspect();paint(); },250);
 })();
 
 (() => {
