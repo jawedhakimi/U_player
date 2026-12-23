@@ -1,0 +1,1061 @@
+import SwiftUI
+import Combine
+import WebKit
+import AVFoundation
+import AVKit
+import MediaPlayer
+
+// Short device-local trace. Never persist URLs, song names or request headers.
+@MainActor
+private func tracePlayback(_ message: String) {
+    let path = URL.cachesDirectory.appending(path:"playback.log")
+    let prior = (try? String(contentsOf:path,encoding:.utf8)) ?? ""
+    let entry = "\(Int(Date().timeIntervalSince1970)) \(message)\n"
+    try? (String(prior.suffix(12000)) + entry).write(to:path,atomically:true,encoding:.utf8)
+}
+
+@main
+struct PlayerApp: App {
+    var body: some Scene {
+        WindowGroup { PlayerScreen().preferredColorScheme(.dark) }
+    }
+}
+
+@MainActor
+final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, MPNowPlayingSessionDelegate {
+    @Published var status = "Preparing filter…"
+    struct Track: Decodable, Equatable {
+        var title = "", artist = "", artwork = ""
+        var playing = false, available = false
+        var position = 0.0, duration = 0.0
+    }
+    @Published var track = Track()
+    let issues = PassthroughSubject<String, Never>()
+    @Published var ready = false
+    let web: WKWebView
+    struct Song: Codable, Identifiable, Equatable {
+        static func == (lhs:Song,rhs:Song) -> Bool { lhs.id == rhs.id }
+        let id: String
+        let title: String
+        let artist: String
+        var url: URL { URL(string: "https://m.youtube.com/watch?v=" + id)! }
+        var artwork: String { "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg" }
+    }
+    let catalog = WKWebView()
+    @Published var results: [Song] = []
+    @Published var queue: [Song] = [] { didSet { updateNowPlaying() } }
+    @Published var index = -1
+    @Published var searching = false
+    @Published var needsConsent = false
+    @Published var searchNote = ""
+    @Published var expanded = false
+    @Published var showQueue = false
+    private var searchTask: Task<Void,Never>?
+    private var generation = UUID()
+    private var manualControl = false
+    private var rejected = Set<URL>()
+    private var loadingURL: URL?
+    @Published private var wantsPlay = false
+    var showPause: Bool { preparing ? wantsPlay : track.playing }
+    private var requestedStart: Double = 0
+    @Published private(set) var preparing = false
+    private var starting = false
+    private var endToken: NSObjectProtocol?
+    var selected: Song? { queue.indices.contains(index) ? queue[index] : nil }
+
+    let library = LocalLibrary()
+    let youtube = YouTubeSync()
+    @Published var showGoogle = false
+    @Published var adding: Song?
+    @Published var showLibrary = false
+    private let cacheURL = URL.cachesDirectory.appending(path:"song-search.json")
+    private lazy var cache = (try? JSONDecoder().decode(SongCache.self,from:Data(contentsOf:cacheURL))) ?? SongCache()
+
+    func playlists(_ song: Song? = nil) {
+        adding = song
+        showLibrary = true
+    }
+
+    func search(_ query: String) {
+        let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard ready, !q.isEmpty else { return }
+        searchTask?.cancel()
+        catalog.stopLoading()
+        results = cache.lookup(q)
+        searching = true
+        searchNote = results.isEmpty ? "" : "Saved results · Refreshing…"
+        let term = q + " music"
+        var parts = URLComponents(string:"https://m.youtube.com/results")!
+        parts.queryItems = [URLQueryItem(name:"search_query",value:term)]
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B")
+        guard let url = parts.url, let file = Bundle.main.url(forResource:"Search",withExtension:"js"),
+              let source = try? String(contentsOf:file,encoding:.utf8) else {
+            searchNote = "Search is unavailable. Reinstall the latest build."
+            searching = false
+            return
+        }
+        catalog.load(URLRequest(url:url))
+        searchTask = Task { @MainActor in
+            defer { if !Task.isCancelled { searching = false; needsConsent = false } }
+            var attempts = 0
+            var latest: [Song] = []
+            while attempts < 28 {
+                try? await Task.sleep(for:.milliseconds(400))
+                guard !Task.isCancelled else { return }
+                let host = catalog.url?.host ?? ""
+                needsConsent = ["consent.youtube.com","consent.google.com"].contains(host)
+                if needsConsent { continue }
+                attempts += 1
+                guard host == "youtube.com" || host.hasSuffix(".youtube.com") else { continue }
+                let response: String? = await withCheckedContinuation { continuation in
+                    catalog.callAsyncJavaScript("return " + source.trimmingCharacters(in:.whitespacesAndNewlines) + "(query)",
+                        arguments:["query":term],in:nil,in:.page) { result in
+                            switch result {
+                            case .success(let value): continuation.resume(returning:value as? String)
+                            case .failure(let error):
+                                print("U_player search script error", (error as NSError).code)
+                                continuation.resume(returning:nil)
+                            }
+                        }
+                }
+                guard let raw = response,
+                    let found = try? JSONDecoder().decode([Song].self,from:Data(raw.utf8)),
+                    !found.isEmpty, !Task.isCancelled else { continue }
+                let stable = found == latest
+                latest = found
+                results = found
+                searchNote = ""
+                if found.count >= 4 || stable { break }
+            }
+            guard !Task.isCancelled else { return }
+            if !latest.isEmpty {
+                cache.save(latest,for:q)
+                try? JSONEncoder().encode(cache).write(to:cacheURL,options:.atomic)
+            } else {
+                searchNote = results.isEmpty ? "No results loaded. Check your connection or try a different search." : "Showing saved results · Refresh failed"
+            }
+        }
+    }
+
+    func cancelSearch() {
+        searchTask?.cancel()
+        catalog.stopLoading()
+        needsConsent = false
+        searching = false
+        searchNote = "Search cancelled"
+    }
+    @Published private(set) var listening = (try? JSONDecoder().decode(ListeningHistory.self,from:UserDefaults.standard.data(forKey:"playHistory") ?? Data())) ?? ListeningHistory()
+    @Published var autoplay = (UserDefaults.standard.object(forKey:"autoSuggest") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(autoplay,forKey:"autoSuggest")
+            updateNowPlaying()
+        }
+    }
+    @Published private(set) var suggestions: [Song] = []
+    private var recorded = false
+    private var related: [Song] = []
+    var canAdvance: Bool {
+        queue.indices.contains(index + 1) || (autoplay && !suggestions.isEmpty)
+    }
+
+    private func rankSongs() {
+        guard let song = selected else { suggestions=[]; return }
+        let liked = (try? JSONDecoder().decode(Set<String>.self,from:UserDefaults.standard.data(forKey:"likedTracks") ?? Data())) ?? []
+        suggestions = listening.recommendations(for:song,queue:queue,related:related,
+            saved:library.lists.flatMap(\.songs),cached:cache.songs,recent:recent,favorites:liked)
+        updateNowPlaying()
+    }
+
+    private func loadSuggestions(for song:Song, generation id:UUID) {
+        related = []
+        rankSongs()
+        guard let file = Bundle.main.url(forResource:"Search",withExtension:"js"),
+              let source = try? String(contentsOf:file,encoding:.utf8) else { return }
+        Task { @MainActor in
+            for wait in [2,3,6] {
+                try? await Task.sleep(for:.seconds(wait))
+                guard generation == id else { return }
+                let raw: String? = await withCheckedContinuation { continuation in
+                    web.callAsyncJavaScript("if(new URL(location.href).searchParams.get('v')!==key)return null; return " +
+                        source.trimmingCharacters(in:.whitespacesAndNewlines) + "(null)",
+                        arguments:["key":song.id],in:nil,in:.page) { result in
+                            continuation.resume(returning:(try? result.get()) as? String)
+                        }
+                }
+                guard generation == id else { return }
+                guard let raw, let songs = try? JSONDecoder().decode([Song].self,from:Data(raw.utf8)),
+                      !songs.isEmpty else { continue }
+                related = songs
+                rankSongs()
+                if songs.count >= 4 { break }
+            }
+        }
+    }
+
+    func enqueue(_ song:Song, next:Bool) {
+        queue.insert(song,at:next ? index + 1 : queue.count)
+        suggestions.removeAll { $0 == song }
+        updateNowPlaying()
+    }
+
+    func playSuggestion(_ song:Song) {
+        enqueue(song,next:true)
+        step(1)
+    }
+
+    func clearHistory() {
+        listening = ListeningHistory()
+        recent = []
+        UserDefaults.standard.removeObject(forKey:"recentSongs")
+        UserDefaults.standard.removeObject(forKey:"playHistory")
+        rankSongs()
+    }
+
+    func choose(_ song: Song) {
+        queue = results
+        play(queue.firstIndex(of:song) ?? 0)
+        expanded = true
+    }
+
+    func step(_ delta: Int) {
+        if delta == 1, index == queue.count - 1, autoplay, let song = suggestions.first {
+            queue.append(song)
+        }
+        guard queue.indices.contains(index + delta) else { return }
+        play(index + delta)
+    }
+
+    func play(_ target: Int) {
+        guard queue.indices.contains(target) else { return }
+        closeMusic(restore:false)
+        index = target
+        let song = queue[target]
+        recorded = false
+        manualControl = false
+        requestedStart = 0
+        preparing = true
+        rejected.removeAll()
+        wantsPlay = true
+        generation = UUID()
+        let id = generation
+        coverTask?.cancel()
+        coverArt = nil
+        loadNowPlayingCover()
+        track = Track(title:song.title,artist:song.artist,artwork:song.artwork,available:true)
+        tracePlayback("selected track")
+        status = "Loading"
+        activateAudio()
+        web.load(URLRequest(url:song.url))
+        loadSuggestions(for:song,generation:id)
+        Task { @MainActor in
+            try? await Task.sleep(for:.seconds(4))
+            guard generation == id, native == nil, preparing else { return }
+            // If a candidate is buffering, give it the rest of its startup budget.
+            if observation != nil { try? await Task.sleep(for:.seconds(5)) }
+            guard generation == id, native == nil, preparing else { return }
+            closeMusic(restore:false)
+            preparing = false
+            tracePlayback("web fallback released")
+            web.callAsyncJavaScript("if(location.href.includes(key)) await window.uRelease?.(pos,play)",
+                arguments:["key":song.id,"pos":requestedStart,"play":wantsPlay],in:nil,in:.page)
+        }
+        Task { @MainActor in
+            var retried = false
+            for wait in [500,750,1250,2000,3000,5000,8000,10000] {
+                try? await Task.sleep(for:.milliseconds(wait))
+                guard generation == id, native == nil else { return }
+                guard web.url?.absoluteString.contains(song.id) == true else { continue }
+                if wantsPlay && !track.playing && (preparing || (!manualControl && track.position < 1)) {
+                    web.callAsyncJavaScript("""
+                        if (!location.href.includes(key)) return;
+                        if (!hold && window.uOwner === "preparing") await window.uRelease?.(pos,true);
+                        else await window.uStart?.();
+                        """,
+                        arguments:["key":song.id,"hold":preparing,"pos":requestedStart],in:nil,in:.page) { result in
+                            if case .failure(let error) = result { print("U_player start", (error as NSError).code) }
+                        }
+                }
+                if !preparing && wait >= 3000 && !retried && !track.playing && track.position == 0 &&
+                    !manualControl && observation == nil && generation == id {
+                    retried = true
+                    tracePlayback("retrying browser source")
+                    web.load(URLRequest(url:song.url.appending(queryItems:[URLQueryItem(name:"uplayer_web",value:"1")])))
+                    continue
+                }
+                if observation == nil && preparing { openMusic() }
+            }
+            if generation == id && wantsPlay && !track.playing && track.position == 0 {
+                status = "Tap play to retry"
+            }
+        }
+    }
+
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = false
+        web = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        tracePlayback("launch")
+        web.navigationDelegate = self
+        web.allowsBackForwardNavigationGestures = true
+        let controller = web.configuration.userContentController
+        guard let file = Bundle.main.url(forResource: "Filter", withExtension: "js"),
+              let source = try? String(contentsOf: file, encoding: .utf8) else {
+            status = "Filter missing · browsing disabled"
+            return
+        }
+        controller.add(self, name: "playback")
+        controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let rules = """
+        [
+          {
+            "trigger": {
+              "url-filter": "^https?://([^/]+[.])?doubleclick[.]net/"
+            },
+            "action": {
+              "type": "block"
+            }
+          },
+          {
+            "trigger": {
+              "url-filter": "^https?://([^/]+[.])?googlesyndication[.]com/"
+            },
+            "action": {
+              "type": "block"
+            }
+          },
+          {
+            "trigger": {
+              "url-filter": "^https?://([^/]+[.])?googleadservices[.]com/"
+            },
+            "action": {
+              "type": "block"
+            }
+          },
+          {
+            "trigger": {
+              "url-filter": "/pagead/"
+            },
+            "action": {
+              "type": "block"
+            }
+          },
+          {
+            "trigger": {
+              "url-filter": "/api/stats/ads"
+            },
+            "action": {
+              "type": "block"
+            }
+          },
+          {
+            "trigger": {
+              "url-filter": "/youtubei/v1/player/ad_break"
+            },
+            "action": {
+              "type": "block"
+            }
+          }
+        ]
+        """
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "AdHosts", encodedContentRuleList: rules) { [weak self] list, _ in
+            guard let self else { return }
+            guard let list else {
+                status = "Filter failed · browsing disabled"
+                return
+            }
+            controller.add(list)
+            ready = true
+            status = "Filter active"
+            catalog.configuration.userContentController.add(list)
+        }
+    }
+
+    private let audioQueue = DispatchQueue(label: "U_player.audio")
+
+    private func activateAudio() {
+        audioQueue.async { [weak self] in
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default)
+                try session.setActive(true)
+            } catch {
+                let reason = error.localizedDescription
+                DispatchQueue.main.async { [weak self] in self?.issues.send(reason) }
+            }
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let key = selected?.id, message.frameInfo.request.url?.absoluteString.contains(key) == true else { return }
+        if let data = message.body as? [String: Any] {
+            if let delta = data["step"] as? Int, native == nil, [-1,1].contains(delta) {
+                step(delta)
+            } else if let error = data["error"] as? String {
+                print("U_player", error)
+                issues.send(error)
+            } else if let log = data["log"] as? String {
+                if let event = log.split(separator:" ").first,
+                   ["pause","playing","loadedmetadata","ended","Lock"].contains(String(event)) {
+                    tracePlayback("web " + event + (log.hasSuffix("hidden") ? " hidden" : ""))
+                }
+
+            } else if let json = try? JSONSerialization.data(withJSONObject: data),
+                      let next = try? JSONDecoder().decode(Track.self, from: json), next != track, native == nil {
+                guard next.available, let song = selected else { return }
+                var updated = next
+                if preparing { updated.position = requestedStart }
+                updated.title = song.title
+                updated.artist = song.artist
+                updated.artwork = song.artwork
+                track = updated
+                if updated.playing && updated.position > 0 { recordPlay() }
+            }
+            return
+        }
+        guard let value = message.body as? String else { return }
+        DispatchQueue.main.async { [weak self] in self?.status = value }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        // A policy interruption can occur when another app handles a link.
+        if failure.domain == "WebKitErrorDomain", failure.code == 102, webView.url != nil { return }
+        DispatchQueue.main.async { [weak self] in self?.issues.send(failure.localizedDescription) }
+    }
+
+    @Published var native: AVPlayer?
+    private var observation: NSKeyValueObservation?
+    private var clockToken: Any?
+    private var commands: [(MPRemoteCommand, Any)] = []
+    private var attempt = UUID()
+
+    func openMusic() {
+        guard native == nil, observation == nil else { return }
+        let id = UUID()
+        attempt = id
+        guard let song = selected else { return }
+        web.callAsyncJavaScript("return location.href.includes(key) ? window.uSource?.() : null",
+            arguments:["key":song.id],in:nil,in:.page) { [weak self] result in
+            guard let self, id == attempt, native == nil else { return }
+            guard case .success(let value) = result, let info = value as? [String:Any],
+                  let urls = info["urls"] as? [String],
+                  let url = urls.compactMap({ URL(string:$0) }).first(where: {
+                      $0.scheme == "https" && $0.host?.hasSuffix(".googlevideo.com") == true && !self.rejected.contains($0)
+                  }) else {
+                if case .success(let value) = result, let data = value as? [String:Any] {
+                    let count = (data["urls"] as? [String])?.count ?? 0
+                    tracePlayback("sources \(count) blob=\(data["blob"] as? Bool ?? false) mse=\(data["mse"] as? Bool ?? false)")
+                } else { tracePlayback("no media yet") }
+                return
+            }
+            tracePlayback("preparing native " + (url.path.contains("manifest") ? "manifest" : "media"))
+            loadingURL = url
+            let item = AVPlayerItem(url:url)
+            let candidate = AVPlayer(playerItem:item)
+            candidate.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+            candidate.isMuted = false
+            candidate.volume = 1
+            observation = item.observe(\.status,options:[.initial,.new]) { [weak self] _,_ in
+                DispatchQueue.main.async {
+                    guard let self, id == self.attempt else { return }
+                    if item.status == .failed {
+                        tracePlayback("native failure \((item.error as NSError?)?.code ?? 0), HTTP \(item.errorLog()?.events.last?.errorStatusCode ?? 0)")
+                        self.tryAlternate(id)
+                    } else if item.status == .readyToPlay && self.native == nil && !self.starting {
+                        self.starting = true
+                        self.begin(candidate,id)
+                    }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+8) { [weak self] in
+                guard let self, id == self.attempt, self.native == nil else { return }
+                self.tryAlternate(id)
+            }
+        }
+    }
+
+    private func tryAlternate(_ id: UUID) {
+        guard id == attempt else { return }
+        if let loadingURL { rejected.insert(loadingURL) }
+        closeMusic()
+        openMusic()
+    }
+
+    private func begin(_ player: AVPlayer, _ id: UUID) {
+        Task { @MainActor in
+            do {
+                guard let item = player.currentItem else { return }
+                let tracks = try await item.asset.loadTracks(withMediaType: .audio)
+                guard id == attempt else { return }
+                guard !tracks.isEmpty else { tryAlternate(id); return }
+                for stream in item.tracks where stream.assetTrack?.mediaType == .video { stream.isEnabled = false }
+                let pos = preparing ? requestedStart : track.position
+                if pos > 0 { await player.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore:.zero,toleranceAfter:.zero) }
+                guard id == attempt else { return }
+                native = player
+                do {
+                    _ = try await web.evaluateJavaScript("window.uTransfer(null,false); true")
+                } catch {
+                    if id == attempt { native = nil; closeMusic() }
+                    return
+                }
+                guard id == attempt else { return }
+                if preparing && requestedStart != pos {
+                    await player.seek(to:CMTime(seconds:requestedStart,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero)
+                    guard id == attempt else { return }
+                }
+                preparing = false
+                observeEnd(item, id)
+                let session = MPNowPlayingSession(players:[player])
+                session.automaticallyPublishesNowPlayingInfo = true
+                session.delegate = self
+                nowSession = session
+                installCommands()
+                updateNowPlaying()
+                if wantsPlay {
+                    player.play()
+                    DispatchQueue.main.asyncAfter(deadline:.now()+7) { [self] in
+                        guard id == self.attempt, self.wantsPlay,
+                              player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                              abs(player.currentTime().seconds - pos) < 0.1 else { return }
+                        self.tryAlternate(id)
+                    }
+                }
+                tracePlayback("native started")
+                observeTime(player)
+                activateNowPlaying()
+            } catch { tryAlternate(id) }
+        }
+    }
+
+    private func observeEnd(_ item: AVPlayerItem, _ id: UUID) {
+        endToken = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object:item, queue:.main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.attempt == id else { return }
+                self.track.playing = false
+                self.wantsPlay = false
+                self.step(1)
+            }
+        }
+    }
+
+    private func observeTime(_ player: AVPlayer) {
+        clockToken = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self, weak player] time in
+                    Task { @MainActor in
+                        guard let self, let active = self.native, active === player, time.seconds.isFinite else { return }
+                        if time.seconds > 0 && active.rate > 0 { self.recordPlay() }
+                        if let duration = active.currentItem?.duration.seconds, duration.isFinite { self.track.duration = duration }
+                        self.track.position = time.seconds
+                        self.track.playing = active.timeControlStatus != .paused
+                    }
+                }
+    }
+
+    func closeMusic(restore: Bool = true) {
+        if let endToken { NotificationCenter.default.removeObserver(endToken) }
+        endToken = nil
+        attempt = UUID()
+        observation = nil
+        starting = false
+        loadingURL = nil
+        guard let player = native else { return }
+        let resume = wantsPlay
+        let position = player.currentTime().seconds
+        player.pause()
+        if let clockToken { player.removeTimeObserver(clockToken) }
+        clockToken = nil
+        for (command, token) in commands { command.removeTarget(token) }
+        commands.removeAll()
+        nowSession?.delegate = nil
+        nowSession = nil
+        native = nil
+        guard restore else { return }
+        web.callAsyncJavaScript("await window.uTransfer(pos,play,'web')", arguments: ["pos": position.isFinite ? position : track.position, "play":resume], in:nil, in:.page)
+    }
+
+    private var nowSession: MPNowPlayingSession?
+
+    private func activateNowPlaying() {
+        guard let session = nowSession, !session.isActive, session.canBecomeActive else { return }
+        session.becomeActiveIfPossible { active in
+            Task { @MainActor in tracePlayback("Now Playing activated=\(active)") }
+        }
+    }
+
+    nonisolated func nowPlayingSessionDidChangeCanBecomeActive(_ session: MPNowPlayingSession) {
+        Task { @MainActor in
+            if self.nowSession === session && self.wantsPlay { self.activateNowPlaying() }
+        }
+    }
+
+    nonisolated func nowPlayingSessionDidChangeActive(_ session: MPNowPlayingSession) {
+        Task { @MainActor in
+            if self.nowSession === session { tracePlayback("Now Playing active=\(session.isActive)") }
+        }
+    }
+
+    private func installCommands() {
+        guard let center = nowSession?.remoteCommandCenter else { return }
+        for (command, play) in [(center.playCommand,true),(center.pauseCommand,false)] {
+            let token = command.addTarget { [weak self] _ in
+                Task { @MainActor in
+                    self?.wantsPlay = play
+                    if play { self?.native?.play() } else { self?.native?.pause() }
+                    if play { self?.activateNowPlaying() }
+                }
+                return .success
+            }
+            commands.append((command, token))
+        }
+        for (command, delta) in [(center.nextTrackCommand,1),(center.previousTrackCommand,-1)] {
+            let token = command.addTarget { [weak self] _ in
+                Task { @MainActor in self?.step(delta) }
+                return .success
+            }
+            commands.append((command, token))
+        }
+        let seek = center.changePlaybackPositionCommand
+        commands.append((seek, seek.addTarget { [weak self] event in
+            guard let request = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let seconds = request.positionTime
+            Task { @MainActor in self?.control("seek", seconds) }
+            return .success
+        }))
+    }
+
+    @Published private(set) var recent: [Song] = (try? JSONDecoder().decode([Song].self, from:UserDefaults.standard.data(forKey:"recentSongs") ?? Data())) ?? []
+    private var coverArt: MPMediaItemArtwork?
+    private var coverTask: Task<Void,Never>?
+
+    private func recordPlay() {
+        guard let song = selected, !recorded else { return }
+        recorded = true
+        listening.record(song)
+        UserDefaults.standard.set(try? JSONEncoder().encode(listening),forKey:"playHistory")
+        recent = [song] + recent.filter { $0 != song }.prefix(49)
+        UserDefaults.standard.set(try? JSONEncoder().encode(recent),forKey:"recentSongs")
+    }
+
+    private func loadNowPlayingCover() {
+        guard let song = selected, let url = URL(string:song.artwork) else { return }
+        coverTask = Task { @MainActor in
+            let request = URLRequest(url:url,cachePolicy:.returnCacheDataElseLoad,timeoutInterval:12)
+            guard let (data,_) = try? await CoverStorage.session.data(for:request),
+                  !Task.isCancelled, selected == song, let image = UIImage(data:data) else { return }
+            let side = min(image.size.width,image.size.height)
+            let square = UIGraphicsImageRenderer(size:CGSize(width:side,height:side)).image { _ in
+                image.draw(at:CGPoint(x:(side-image.size.width)/2,y:(side-image.size.height)/2))
+            }
+            coverArt = MPMediaItemArtwork(boundsSize:square.size) { _ in square }
+            updateNowPlaying()
+        }
+    }
+
+    private func updateNowPlaying() {
+        guard let native else { return }
+        guard let center = nowSession?.remoteCommandCenter else { return }
+        center.nextTrackCommand.isEnabled = canAdvance
+        center.previousTrackCommand.isEnabled = index > 0
+        var info: [String:Any] = [
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyPlaybackQueueIndex: index,
+            MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count,
+            MPMediaItemPropertyTitle: track.title, MPMediaItemPropertyArtist: track.artist,
+        ]
+        if let coverArt { info[MPMediaItemPropertyArtwork] = coverArt }
+        native.currentItem?.nowPlayingInfo = info
+        tracePlayback("Now Playing metadata artwork=\(coverArt != nil)")
+    }
+
+    func control(_ action: String, _ value: Double = 0) {
+        if action == "toggle" { manualControl = true; wantsPlay = preparing ? !wantsPlay : !track.playing }
+        if action == "seek" {
+            guard value.isFinite else { return }
+            track.position = max(0,value)
+            requestedStart = track.position
+        }
+        if preparing { return }
+        if let native {
+            if action == "toggle" {
+                if wantsPlay { native.play() } else { native.pause() }
+                track.playing = native.timeControlStatus != .paused
+            } else if action == "seek" {
+                let pos = value
+                native.seek(to: CMTime(seconds:max(0,pos),preferredTimescale:600), toleranceBefore:.zero,toleranceAfter:.zero)
+            }
+            if wantsPlay { activateNowPlaying() }
+            return
+        }
+        web.callAsyncJavaScript("if (!window.uControl) throw Error('Open YouTube first'); await window.uControl(action, value)",
+            arguments: ["action": action, "value": value], in: nil, in: .page) { [weak self] result in
+            if case .failure(let error) = result { self?.issues.send(error.localizedDescription) }
+        }
+    }
+
+    func report(_ phase: ScenePhase) {
+        tracePlayback("\(phase) \(native == nil ? "web" : "native") playing=\(track.playing) position=\(Int(track.position))")
+        let audio = AVAudioSession.sharedInstance()
+        print("U_player",phase,native == nil ? "web" : "native", "output",audio.currentRoute.outputs.map { $0.portType.rawValue }, "volume",audio.outputVolume)
+        if let session = nowSession {
+            tracePlayback("Now Playing phase active=\(session.isActive) eligible=\(session.canBecomeActive)")
+            if wantsPlay { activateNowPlaying() }
+        }
+        if phase == .inactive, native == nil, preparing { openMusic() }
+        web.requestMediaPlaybackState { state in
+            tracePlayback("WebKit state \(state.rawValue)")
+        }
+    }
+}
+
+struct Page: UIViewRepresentable {
+    let web: WKWebView
+    func makeUIView(context: Context) -> WKWebView { web }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+struct SongRow: View {
+    let song: Browser.Song
+    var body: some View {
+        HStack(spacing:12) {
+            CachedCover(url:URL(string:song.artwork)) { phase in
+                if let image = phase.image { image.resizable().scaledToFill() }
+                else { Color.gray.opacity(0.25) }
+            }
+            .frame(width:50,height:50).clipShape(RoundedRectangle(cornerRadius:6))
+            VStack(alignment:.leading,spacing:4) {
+                Text(song.title).font(.headline).foregroundStyle(.white)
+                Text(song.artist).font(.subheadline).foregroundStyle(.secondary)
+            }.lineLimit(1)
+            Spacer(minLength:0)
+        }.contentShape(Rectangle())
+    }
+}
+
+struct PlayerScreen: View {
+    @StateObject private var browser = Browser()
+    @Environment(\.scenePhase) private var phase
+    @State private var issue = ""
+    @State private var showingIssue = false
+    var body: some View {
+        ZStack {
+            Page(web:browser.web).allowsHitTesting(false).accessibilityHidden(true)
+            Page(web:browser.catalog).allowsHitTesting(browser.needsConsent).accessibilityHidden(!browser.needsConsent).zIndex(browser.needsConsent ? 3 : 0)
+            MusicShell(browser:browser,library:browser.library)
+            if browser.expanded {
+                MusicPanel(browser:browser) { browser.expanded=false }
+                    .transition(.move(edge:.bottom)).zIndex(1)
+            }
+        }
+        .animation(.snappy(duration:0.3),value:browser.expanded)
+        .overlay(alignment:.topTrailing) {
+            if browser.needsConsent {
+                Button("Cancel") { browser.cancelSearch() }.buttonStyle(.borderedProminent).tint(.black).padding()
+            }
+        }
+        .sheet(isPresented:$browser.showGoogle) {
+            GoogleSettings(sync:browser.youtube,library:browser.library)
+        }
+        .sheet(isPresented:$browser.showLibrary) {
+            LibrarySheet(browser:browser,library:browser.library)
+        }
+        .sheet(isPresented:$browser.showQueue) {
+            NavigationStack {
+                List {
+                    Toggle("Autoplay suggestions",isOn:$browser.autoplay).tint(.green)
+                    ForEach(browser.queue.indices,id:\.self) { i in
+                        Button {
+                            if browser.index != i { browser.play(i) }
+                            browser.showQueue=false
+                            browser.expanded=true
+                        } label: {
+                            HStack {
+                                SongRow(song:browser.queue[i])
+                                if i == browser.index { Image(systemName:"waveform").foregroundStyle(.red) }
+                            }
+                        }
+                    }
+                    if !browser.suggestions.isEmpty {
+                        Section(browser.autoplay ? "Suggested next" : "Suggestions") {
+                            ForEach(browser.suggestions) { song in
+                                Button {
+                                    browser.playSuggestion(song)
+                                    browser.showQueue=false
+                                    browser.expanded=true
+                                } label: { SongRow(song:song) }
+                            }
+                        }
+                    }
+                }.navigationTitle("Up Next").toolbar { Button("Done") { browser.showQueue=false } }
+            }.preferredColorScheme(.dark)
+        }
+        .tint(.white)
+        .onChange(of:phase,initial:true) { _,next in
+            browser.report(next)
+            if next == .active && UserDefaults.standard.object(forKey:"googleAutoSync") as? Bool != false {
+                Task { await browser.youtube.sync(browser.library,automatic:true) }
+            }
+        }
+        .onReceive(browser.issues.receive(on:DispatchQueue.main)) { message in
+            issue=message
+            showingIssue=true
+        }
+        .alert("Playback",isPresented:$showingIssue) { Button("OK") {} } message: { Text(issue) }
+    }
+}
+
+struct SystemVolume: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let volume = MPVolumeView()
+        volume.tintColor = .white
+        return volume
+    }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+
+struct RouteButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = .white
+        picker.activeTintColor = .systemPink
+        return picker
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+struct MusicPanel: View {
+    @ObservedObject var browser: Browser
+    let browse: () -> Void
+    @GestureState private var pull: CGFloat = 0
+    @State private var scrollY: CGFloat = 0
+    @State private var scrub: Double?
+    @AppStorage("likedTracks") private var liked = Data()
+    private var track: Browser.Track { browser.track }
+    private var key: String { browser.selected?.url.absoluteString ?? track.title }
+    private var favorites: Set<String> { (try? JSONDecoder().decode(Set<String>.self, from: liked)) ?? [] }
+
+    private func time(_ seconds: Double) -> String {
+        let n = Int(max(0, min(seconds, 99999999)))
+        return String(format: "%d:%02d", n / 60, n % 60)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width - 72, max(160, geo.size.height - 382), 410)
+            CachedCover(url: URL(string: track.artwork)) { phase in
+                ZStack {
+                    LinearGradient(colors: [Color(red:0.31,green:0.25,blue:0.4), .black], startPoint:.topLeading,endPoint:.bottomTrailing)
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                            .frame(width: geo.size.width,height:geo.size.height)
+                            .clipped().scaleEffect(1.35).blur(radius: 56)
+                            .overlay(.black.opacity(0.48))
+                    }
+                }.frame(width:geo.size.width,height:geo.size.height)
+                 .ignoresSafeArea()
+                 .overlay {
+                    ScrollView(showsIndicators:false) {
+                        VStack(spacing: 0) {
+                            Button(action: browse) {
+                                Capsule().fill(.white.opacity(0.45)).frame(width:42,height:5)
+                                    .frame(width:120,height:36)
+                            }.accessibilityLabel("Minimize player")
+                            Spacer(minLength: 8)
+                            Group {
+                                if let cover = phase.image {
+                                    cover.resizable().scaledToFill()
+                                } else {
+                                    ZStack {
+                                        Color.white.opacity(0.12)
+                                        Image(systemName:"music.note").font(.system(size:72))
+                                    }
+                                }
+                            }
+                            .frame(width:side,height:side)
+                            .clipShape(RoundedRectangle(cornerRadius:12,style:.continuous))
+                            .shadow(color:.black.opacity(0.33),radius:18,y:12)
+                            .scaleEffect(track.playing ? 1 : 0.87)
+                            .animation(.easeInOut(duration:0.3),value:track.playing)
+                            Spacer(minLength: 25)
+                            if track.available {
+                                HStack(spacing:14) {
+                                    VStack(alignment:.leading,spacing:3) {
+                                        Text(track.title.isEmpty ? "Now Playing" : track.title).font(.title3.bold())
+                                        Text(track.artist.isEmpty ? "YouTube" : track.artist)
+                                            .font(.title3).foregroundStyle(.white.opacity(0.72))
+                                    }.lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
+                                    Button {
+                                        var set = favorites
+                                        if !set.insert(key).inserted { set.remove(key) }
+                                        liked = (try? JSONEncoder().encode(set)) ?? liked
+                                    } label: {
+                                        Image(systemName:favorites.contains(key) ? "star.fill" : "star")
+                                    }.accessibilityLabel(favorites.contains(key) ? "Remove favorite" : "Favorite")
+                                    Menu {
+                                        Button("Minimize player", systemImage:"magnifyingglass", action:browse)
+                                        if let song = browser.selected {
+                                            Button("Add to playlist",systemImage:"text.badge.plus") { browser.playlists(song) }
+                                        }
+                                        if let url = browser.selected?.url { ShareLink(item:url) }
+                                    } label: {
+                                        Image(systemName:"ellipsis").frame(width:32,height:32).background(.white.opacity(0.17),in:Circle())
+                                    }
+                                }
+                                VStack(spacing:0) {
+                                    SeekBar(position:track.position,duration:track.duration,preview:$scrub) {
+                                        browser.control("seek",$0)
+                                    }
+                                    .onChange(of:browser.selected?.id) { _,_ in scrub = nil }
+                                    HStack {
+                                        Text(time(scrub ?? track.position))
+                                        Spacer()
+                                        Text(track.duration > 0 ? "−" + time(track.duration - (scrub ?? track.position)) : "LIVE")
+                                    }.font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.72))
+                                }.padding(.top,14)
+                                HStack(spacing:48) {
+                                    Button { browser.step(-1) } label: { Image(systemName:"backward.end.fill") }.disabled(browser.index<=0).accessibilityLabel("Previous track")
+                                    Button { browser.control("toggle") } label: {
+                                        Image(systemName:browser.showPause ? "pause.fill" : "play.fill").font(.system(size:44)).frame(width:56,height:56)
+                                    }
+                                    Button { browser.step(1) } label: { Image(systemName:"forward.end.fill") }.disabled(!browser.canAdvance).accessibilityLabel("Next track")
+                                }.font(.system(size:29)).padding(.vertical,21)
+                                HStack {
+                                    Image(systemName:"speaker.fill")
+                                    SystemVolume().frame(height:30)
+                                    Image(systemName:"speaker.wave.3.fill")
+                                }.font(.caption).foregroundStyle(.white.opacity(0.7))
+                            } else {
+                                Button("Choose a song",action:browse).buttonStyle(.bordered)
+                            }
+                            Text(browser.preparing ? (browser.showPause ? "Preparing audio…" : "Paused") : browser.native != nil ? "Native audio" : browser.status == "Loading" ? "Loading…" : browser.status == "Tap play to retry" ? browser.status : "Web playback · May pause on lock")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer(minLength:12)
+                            HStack {
+                                Button(action:browse) { Label("Minimize",systemImage:"chevron.down") }
+                                Spacer()
+                                RouteButton().frame(width:46,height:46)
+                                Spacer()
+                                Button { browser.showQueue=true } label: { Label("Up Next",systemImage:"list.bullet") }
+                            }.font(.subheadline.weight(.medium))
+                        }.padding(.horizontal,32).frame(minHeight:geo.size.height)
+                         .background(GeometryReader { content in
+                             Color.clear.preference(key:PlayerScrollPosition.self,
+                                 value:content.frame(in:.named("playerScroll")).minY)
+                         })
+                    }
+                    .coordinateSpace(name:"playerScroll")
+                    .onPreferenceChange(PlayerScrollPosition.self) { scrollY = $0 }
+                    .scrollBounceBehavior(.basedOnSize)
+                 }
+            }.foregroundStyle(.white).tint(.white)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .contentShape(Rectangle())
+        .offset(y:pull)
+        .simultaneousGesture(DragGesture(minimumDistance:12,coordinateSpace:.global)
+            .updating($pull) { drag, offset, _ in
+                let dy = drag.translation.height
+                guard scrollY >= -1, dy > abs(drag.translation.width)*1.3, scrub == nil else { return }
+                offset = max(0,dy - max(0,scrollY))
+            }.onEnded { drag in
+                let dy = drag.translation.height
+                guard scrollY >= -1, scrub == nil, dy > abs(drag.translation.width)*1.3 else { return }
+                if dy > 85 || (dy > 32 && drag.predictedEndTranslation.height > 155) { browse() }
+            })
+        .animation(.snappy(duration:0.25),value:pull == 0)
+    }
+}
+
+private struct SeekBar: View {
+    let position: Double
+    let duration: Double
+    @Binding var preview: Double?
+    let seek: (Double) -> Void
+
+    private var displayed: Double { min(max(0,preview ?? position),duration) }
+
+    var body: some View {
+        GeometryReader { geo in
+            let length = max(1,geo.size.width)
+            let x = length * displayed / max(duration,0.001)
+            let height: CGFloat = preview == nil ? 5 : 8
+            ZStack(alignment:.leading) {
+                Capsule().fill(.white.opacity(0.25)).frame(height:height)
+                Capsule().fill(.white).frame(width:x,height:height)
+                Circle().fill(.white).frame(width:14,height:14).offset(x:x-7)
+            }
+            .frame(width:length,height:44,alignment:.leading)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance:0,coordinateSpace:.local)
+                .onChanged { touch in
+                    preview = min(max(touch.location.x / length,0),1) * duration
+                }
+                .onEnded { touch in
+                    let target = min(max(touch.location.x / length,0),1) * duration
+                    preview = nil
+                    seek(target)
+                })
+        }
+        .frame(height:44)
+        .disabled(duration <= 0)
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel("Position")
+        .accessibilityIdentifier("songTimeline")
+        .accessibilityValue(String(format:"%d:%02d",Int(displayed)/60,Int(displayed)%60))
+        .accessibilityAdjustableAction { direction in
+            seek(min(duration,max(0,displayed + (direction == .increment ? 10 : -10))))
+        }
+    }
+}
+
+private struct PlayerScrollPosition: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value:inout CGFloat,nextValue:()->CGFloat) { value = nextValue() }
+}
+
+struct SongSearch: View {
+    @ObservedObject var browser: Browser
+    @Binding var query: String
+    @FocusState private var typing: Bool
+    var body: some View {
+        VStack(spacing:12) {
+                HStack {
+                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search songs and artists", text:$query)
+                        .focused($typing).submitLabel(.search).onSubmit { browser.search(query) }
+                    if browser.searching { ProgressView() }
+                    else if !query.isEmpty {
+                        Button { browser.search(query); typing = false } label: { Image(systemName:"arrow.right.circle.fill") }
+                            .accessibilityLabel("Search")
+                    }
+                }.disabled(!browser.ready).padding(12).background(.white.opacity(0.1),in:Capsule()).padding(.horizontal)
+                if browser.results.isEmpty {
+                    Spacer()
+                    Image(systemName:"music.note.list").font(.system(size:44)).foregroundStyle(.secondary)
+                    Text(browser.searching ? "Searching…" : browser.ready ? "Find your next song" : browser.status).font(.title3.bold())
+                    Text(browser.searchNote.isEmpty ? "Search by song or artist to start a queue." : browser.searchNote)
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+                    Spacer()
+                } else {
+                    if !browser.searchNote.isEmpty { Text(browser.searchNote).font(.caption).foregroundStyle(.secondary) }
+                    List(browser.results) { song in
+                        HStack {
+                            Button { typing=false; browser.choose(song) } label: { SongRow(song:song) }.buttonStyle(.plain)
+                            Menu {
+                                Button("Add to playlist",systemImage:"text.badge.plus") { browser.playlists(song) }
+                                if browser.selected != nil {
+                                    Button("Play next", systemImage:"text.insert") { browser.enqueue(song,next:true) }
+                                    Button("Add to queue", systemImage:"text.append") { browser.enqueue(song,next:false) }
+                                }
+                            } label: { Image(systemName:"ellipsis").frame(width:36,height:44) }
+                        }.listRowSeparator(.hidden)
+                    }.listStyle(.plain).scrollDismissesKeyboard(.immediately)
+                }
+        }
+        .safeAreaPadding(.bottom,135)
+    }
+}

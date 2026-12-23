@@ -1,0 +1,13 @@
+.DS_Store
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+*.xcarchive
+*.ipa
+*.p12
+*.mobileprovision
+.env
+.env.*
+GoogleService-Info.plist
+client_secret*.json
