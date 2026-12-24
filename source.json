@@ -1,0 +1,36 @@
+{
+  "name": "U Player",
+  "identifier": "com.jawedhakimi.uplayer.source",
+  "sourceURL": "https://raw.githubusercontent.com/jawedhakimi/U_player/altstore/source.json",
+  "iconURL": "https://raw.githubusercontent.com/jawedhakimi/U_player/altstore/icon.png",
+  "subtitle": "U Player for iPhone",
+  "description": "Native playback controls, playlists, favorites and search for iPhone. Uses the YouTube Music website. Playback and offline availability depend on the source. Independent app, unaffiliated with YouTube.",
+  "apps": [
+    {
+      "name": "U Player",
+      "bundleIdentifier": "com.jawedhakimi.UPlayerResearch",
+      "developerName": "jawedhakimi",
+      "subtitle": "Music player for iPhone",
+      "localizedDescription": "Native playback controls, playlists, favorites and search for iPhone. Uses the YouTube Music website. Playback and offline availability depend on the source. Independent app, unaffiliated with YouTube.",
+      "iconURL": "https://raw.githubusercontent.com/jawedhakimi/U_player/altstore/icon.png",
+      "tintColor": "217F84",
+      "versions": [
+        {
+          "version": "1.1",
+          "buildVersion": "2",
+          "date": "2026-12-24T18:53:04Z",
+          "localizedDescription": "Clear search with one tap in both interfaces. Includes playback and download fixes.",
+          "downloadURL": "https://raw.githubusercontent.com/jawedhakimi/U_player/altstore/U_Player-1.1.ipa",
+          "size": 1120552,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      },
+      "screenshotURLs": []
+    }
+  ],
+  "news": []
+}
