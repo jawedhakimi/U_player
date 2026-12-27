@@ -1,14 +1,14 @@
 # Connect YouTube to U_player
 
-Use the Google account that owns your YouTube playlists. U_player requests read-only access. It never writes to the Google account.
+Use the Google account that owns your YouTube playlists. Read-only sync is the default. Two-way sync lets you approve individual song additions and removals.
 
 ## One-time setup
 
 1. Open [Personal mode onboarding](https://console.cloud.google.com/auth/overview/personal). Create or choose a personal project. Google limits this project to its creator. See [Google Auth Platform setup](https://support.google.com/cloud/answer/15544987).
 2. Choose **iOS** and name the client **U_player**. Enter the bundle ID `com.jawedhakimi.UPlayerResearch`. If asked for the Apple Team ID use `3JYMB83B59`. Leave App Store ID blank for this personal build.
 3. Save the client and copy the public client ID ending in `.apps.googleusercontent.com`. It is also available under [Clients](https://console.cloud.google.com/auth/clients). Use the same project throughout.
-4. Open [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com) and enable it. If Google asks for a scope, select `https://www.googleapis.com/auth/youtube.readonly`.
-5. On the iPhone, open **Library → YouTube sync**. Paste the client ID. Tap **Sign in with Google** and approve read-only YouTube access in the system browser. The refresh credential stays in the iPhone Keychain. No API key, password or client secret goes into U_player.
+4. Open [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com) and enable it. Under Data Access use `https://www.googleapis.com/auth/youtube.readonly` for import or `https://www.googleapis.com/auth/youtube.force-ssl` for two-way sync.
+5. On the iPhone, tap the account icon in the top right. In Classic, tap **Sync**. Open **How to get a Google client ID and sync** for the step-by-step guide. Choose the sync mode before signing in. Paste the client ID. Tap **Sign in with Google** and approve the selected YouTube permission in the system browser. The refresh credential stays in the iPhone Keychain. No API key, password or client secret goes into U_player.
 6. Open **Library → Playlists**. Compare one imported list with YouTube. Add one song in U_player and another on YouTube. Tap **Library → YouTube sync → Sync now** and confirm both appear on the iPhone and only the YouTube addition appears online.
 
 Already started an External project? Use [Audience](https://console.cloud.google.com/auth/audience) to add your account under Test users, [Data Access](https://console.cloud.google.com/auth/scopes) to add the read-only scope, and [Clients](https://console.cloud.google.com/auth/clients) to create the iOS client. [Google testing rules](https://support.google.com/cloud/answer/15549945) expire this authorization after seven days. Switching to Personal mode requires a new project.
@@ -21,7 +21,13 @@ Already started an External project? Use [Audience](https://console.cloud.google
 - Use the plus menu beside a song to copy it to another local list. Search and Now Playing also offer Add to playlist.
 - Sign out removes the app login. To revoke account access use [Google connections](https://myaccount.google.com/connections). Local copies remain until deleted.
 
-## Transfer back to YouTube Music
+## Send edits to YouTube
+
+If already signed in read-only, sign out, turn on **Two-way playlist sync**, and reconnect. This requests broader YouTube management permission. Test with a private playlist first. After adding or removing a song in an imported playlist, tap **Sync now**. Under **Review local edits**, tap an edit and confirm or cancel it. A removal deletes every matching entry shown in the confirmation. Prior local edits can also appear. Daily refresh only reads. No audio files are uploaded. Whole playlists, renames, reordering and likes are not published.
+
+If a write is interrupted, refresh before retrying. YouTube may have applied some edits. For duplicate entries, U Player stores one song locally but checks the individual YouTube playlist item IDs before removing them.
+
+## Export a local playlist
 
 Open **Library → Playlists → a playlist → Export CSV** and save it in Files. Export each playlist separately. The UTF-8 file lists title, artist, YouTube video ID and YouTube Music URL in playback order. No audio or credentials are included.
 

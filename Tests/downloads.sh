@@ -25,6 +25,10 @@ let file = root.appendingPathComponent("sample.wav")
 precondition(AudioSource.direct("http://example.org/song.mp3")==nil)
 precondition(AudioSource.direct("https://music.youtube.com/watch?v=abcdefghijk")==nil)
 precondition(AudioSource.direct("https://example.org/song.m4a?q=1") != nil)
+let direct = AudioSource.direct("https://example.org/download?id=123")!
+let response = URLResponse(url:direct,mimeType:"audio/mp4",expectedContentLength:500,textEncodingName:nil)
+precondition(AudioSource.audioExtension(response,link:direct) == "m4a")
+precondition(AudioSource.audioExtension(URLResponse(url:direct,mimeType:"text/html",expectedContentLength:500,textEncodingName:nil),link:direct) == nil)
 await store.importFile(file,song:song)
 guard let saved = store.file(song) else { fatalError(store.message) }
 precondition(saved.deletingLastPathComponent().standardizedFileURL.path == Downloads.folder.standardizedFileURL.path)
@@ -33,7 +37,14 @@ precondition(abs(length.seconds-1)<0.05)
 await store.importFile(file,song:song)
 precondition(store.available.count == 1)
 let restored = Downloads()
-precondition(restored.file(song)==saved)
+precondition(restored.file(song)==saved && restored.savedIDs.contains(song.id))
+let moved = root.appendingPathComponent("moved.wav")
+try FileManager.default.moveItem(at:saved,to:moved)
+restored.refreshFiles()
+precondition(restored.savedIDs.isEmpty)
+try FileManager.default.moveItem(at:moved,to:saved)
+restored.refreshFiles()
+precondition(restored.savedIDs.contains(song.id))
 let bad = root.appendingPathComponent("bad.mp3")
 try Data("not music".utf8).write(to:bad)
 await restored.importFile(bad,song:Browser.Song(id:"bad",title:"Bad",artist:"X"))
@@ -51,6 +62,39 @@ precondition(restored.eligible([],likes:likes).isEmpty)
 restored.automaticLikes = true
 precondition(restored.eligible([],likes:likes) == [song.id])
 precondition(restored.eligible([list],likes:likes).count == 1)
+let missing = Browser.Song(id:"lmnopqrstuv",title:"Missing",artist:"X")
+let other = Browser.Song(id:"98765432109",title:"Other",artist:"X")
+let audio = URL(string:"https://example.org/song.wav")!
+restored.resolve = { item in item == missing ? nil : audio }
+restored.transfer = { request in
+    let copy = root.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.copyItem(at:file,to:copy)
+    return (copy,HTTPURLResponse(url:audio,statusCode:200,httpVersion:nil,headerFields:["Content-Type":"audio/wav"])!)
+}
+restored.download([song,missing,other,song])
+precondition(restored.pending.count == 3)
+for _ in 0..<200 where !restored.pending.isEmpty { try await Task.sleep(for:.milliseconds(25)) }
+precondition(restored.pending.isEmpty && restored.available.count == 2)
+precondition(restored.failures[missing.id] != nil && restored.file(other) != nil)
+precondition(restored.entries.first(where:{$0.id == other.id})?.link == nil)
+restored.download([song,other])
+precondition(restored.pending.isEmpty)
+precondition(restored.unavailable.contains(missing.id))
+restored.resolve = { _ in throw URLError(.timedOut) }
+restored.download([missing])
+for _ in 0..<200 where !restored.pending.isEmpty { try await Task.sleep(for:.milliseconds(25)) }
+precondition(!restored.unavailable.contains(missing.id) && restored.failures[missing.id] != nil)
+await restored.importFile(file,song:missing)
+precondition(restored.savedIDs.contains(missing.id) && restored.failures[missing.id] == nil)
+print("Passed unavailable source, retryable timeout and recovery by import")
+let repeated = Array(repeating:restored.available[0],count:500)
+let ids = restored.savedIDs
+let start = Date()
+for _ in 0..<10 { precondition(repeated.filter { $0.file(in:Downloads.folder) != nil }.count == 500) }
+let mid = Date()
+for _ in 0..<10 { precondition(repeated.filter { ids.contains($0.id) }.count == 500) }
+print("5000 status lookups, ms: filesystem",Int(mid.timeIntervalSince(start)*1000),"cached",Date().timeIntervalSince(mid)*1000)
+print("Passed manual playlist download, duplicate, unavailable source, temporary URL and saved-file checks")
 print("Passed favorite and playlist selection, direct-link validation, audio import, duration, persistence, duplicate protection, invalid file and deletion")
 SWIFT
 } > "$work/check.swift"

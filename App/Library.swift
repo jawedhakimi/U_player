@@ -65,6 +65,32 @@ struct YouTubeSource: Codable, Identifiable {
     var customOrder = false
 }
 
+struct PlaylistEdit: Identifiable, Equatable {
+    let listID: UUID
+    let playlist, channel, name, video, title: String
+    let itemIDs: [String]
+    var id: String { listID.uuidString + ":" + video }
+    var adding: Bool { itemIDs.isEmpty }
+
+    static func pending(_ list: LocalPlaylist, rows: [(item:String, video:String, title:String)]) -> [Self] {
+        guard let link = list.source else { return [] }
+        let remote = Dictionary(grouping: rows, by: { $0.video })
+        func edit(_ video:String, _ title:String, _ ids:[String]) -> Self {
+            Self(listID:list.id, playlist:link.id, channel:link.channel, name:link.title,
+                 video:video, title:title, itemIDs:ids.sorted())
+        }
+        let additions = list.songs.compactMap { song -> Self? in
+            guard link.local.contains(song.id), remote[song.id] == nil, !song.localOnly,
+                  song.id.range(of:#"^[a-zA-Z0-9_-]{11}$"#,options:.regularExpression) != nil else { return nil }
+            return edit(song.id,song.title,[])
+        }
+        return additions + link.hidden.sorted().compactMap { video in
+            guard let matches = remote[video], let first = matches.first else { return nil }
+            return edit(video,first.title,matches.map { $0.item })
+        }
+    }
+}
+
 struct SongCache: Codable {
     struct Entry: Codable {
         let query: String
@@ -308,6 +334,7 @@ struct PlaylistDetail: View {
                 if list.songs.isEmpty {
                     Text("Use the menu beside a search result to add songs.").foregroundStyle(.secondary)
                 } else {
+                    DownloadAction(store:browser.downloads,songs:list.songs,playlist:true)
                     Button { start(list,0) } label: { Label("Play all",systemImage:"play.fill") }
                 }
                 ForEach(list.songs) { song in
@@ -356,7 +383,7 @@ struct CachedCover<Content: View>: View {
             if let image, loaded == url { content(.success(Image(uiImage:image))) }
             else { content(.empty) }
         }.task(id:url) {
-            guard let url else { return }
+            guard let url, url.scheme == "https" else { return }
             let request = URLRequest(url:url,cachePolicy:.returnCacheDataElseLoad,timeoutInterval:12)
             guard let (data,reply) = try? await CoverStorage.session.data(for:request),
                   (reply as? HTTPURLResponse)?.statusCode == 200,

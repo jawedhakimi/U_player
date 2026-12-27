@@ -14,6 +14,7 @@
 		164CCAC17204D7A6BBD72396 /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE715CCCCF4E83FDC7C8 /* Discovery.swift */; };
 		164CCAC37204D7A6BBD72396 /* Hybrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE735CCCCF4E83FDC7C8 /* Hybrid.swift */; };
 		164CCAFA7204D7A6BBD72396 /* Downloads.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CEFA5CCCCF4E83FDC7C8 /* Downloads.swift */; };
+		A81232780695B691443E9073 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B812AE7031790FFEF5576AA5 /* PrivacyInfo.xcprivacy */; };
 		245232780695B691443E9073 /* Filter.js in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7031790FFEF5576AA5 /* Filter.js */; };
 		2452327A0695B691443E9073 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7231790FFEF5576AA5 /* Assets.xcassets */; };
 		245232790695B691443E9073 /* Search.js in Resources */ = {isa = PBXBuildFile; fileRef = 553FAE7131790FFEF5576AA5 /* Search.js */; };
@@ -23,6 +24,7 @@
 
 /* Begin PBXFileReference section */
 		0FCCB69C8D9EC3E097F7ECB8 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		B812AE7031790FFEF5576AA5 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		553FAE7031790FFEF5576AA5 /* Filter.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Filter.js; sourceTree = "<group>"; };
 		553FAE7231790FFEF5576AA5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		553FAE7131790FFEF5576AA5 /* Search.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Search.js; sourceTree = "<group>"; };
@@ -58,6 +60,7 @@
 		911F9CB508E57C2AE92DF3C4 /* App */ = {
 			isa = PBXGroup;
 			children = (
+				B812AE7031790FFEF5576AA5 /* PrivacyInfo.xcprivacy */,
 				553FAE7031790FFEF5576AA5 /* Filter.js */,
 				553FAE7231790FFEF5576AA5 /* Assets.xcassets */,
 				553FAE7131790FFEF5576AA5 /* Search.js */,
@@ -129,6 +132,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A81232780695B691443E9073 /* PrivacyInfo.xcprivacy in Resources */,
 				245232780695B691443E9073 /* Filter.js in Resources */,
 				2452327A0695B691443E9073 /* Assets.xcassets in Resources */,
 				245232790695B691443E9073 /* Search.js in Resources */,

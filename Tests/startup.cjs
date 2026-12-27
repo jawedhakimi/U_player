@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
+let clock;
 const listeners = {}, messages = [];
 const emit = name => listeners[name].forEach(fn=>fn({target:v}));
 const v = {
@@ -18,7 +19,7 @@ const document={
 const window={webkit:{messageHandlers:{playback:{postMessage:m=>messages.push(m)}}}};
 vm.runInNewContext(fs.readFileSync("App/Filter.js","utf8"),{
   location:{hostname:"m.youtube.com",pathname:"/watch",search:"?v=abcdefghijk"},
-  window,document,navigator:{},MutationObserver:class {observe(){}},setInterval(){}
+  window,document,navigator:{mediaSession:{setPositionState:state=>clock=state}},MutationObserver:class {observe(){}},setInterval(){}
 });
 (async()=>{
   emit("loadstart");
@@ -45,5 +46,23 @@ vm.runInNewContext(fs.readFileSync("App/Filter.js","utf8"),{
   assert.equal(v.currentTime,0);
   await window.uControl("seek",150);
   assert.equal(v.currentTime,150);
+  emit("playing");
+  assert.equal(clock.position,150);
+  assert.equal(clock.duration,300);
+  window.uAd=()=>true;
+  v.currentTime=5;
+  v.paused=true;
+  await window.uRelease(0,true);
+  assert.equal(v.currentTime,5);
+  assert(!v.paused);
+  assert.equal(messages.at(-1).position,0);
+  assert.equal(messages.at(-1).duration,0);
+  assert.equal(clock.position,150);
+  v.paused=true;
+  v.play=async()=>{throw Error("Unavailable")};
+  assert.equal(await window.uControl("play"),false);
+  assert(!messages.some(m=>m.error));
+  console.log("Passed failed web control without a modal error");
+  console.log("Passed ad-to-song timing isolation and media session clock");
   console.log("Passed silent preparation, native handoff, fallback and 2:30 web seek");
 })().catch(err=>{console.error(err);process.exitCode=1});

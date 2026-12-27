@@ -145,16 +145,24 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
             let seconds = row["seconds"].flatMap(Int.init).flatMap { (1...86400).contains($0) ? $0 : nil }
             return Browser.Song(id:key,title:String(title.prefix(300)),artist:String(artist.prefix(180)),lengthSeconds:seconds)
         }
-        select(songs,id:id)
+        select(songs,id:id,direct:data["direct"] as? Bool == true)
     }
 
-    private func select(_ tracks:[Browser.Song],id:String) {
+    private func select(_ tracks:[Browser.Song],id:String,direct:Bool) {
         guard let browser,let index = tracks.firstIndex(where:{$0.id == id}) else { return }
         guard browser.ready else { browser.issues.send("Playback is still preparing. Tap the song again."); return }
-        if browser.selected?.id == id && !browser.offlineQueue { sync(); return }
+        if browser.selected?.id == id && !browser.offlineQueue {
+            if direct {
+                browser.expanded = true
+                if !browser.showPause { browser.control("toggle") }
+            }
+            sync()
+            return
+        }
         browser.stopRadio()
         browser.queue = tracks
         browser.play(index)
+        browser.expanded = true
         sync()
     }
 
@@ -186,8 +194,12 @@ struct HybridShell:View {
     @AppStorage("useMusicSite") private var hybrid = true
     var body:some View {
         VStack(spacing:0) {
-            if site.searching {
-                HStack(spacing:16) {
+            HStack(spacing:16) {
+                Button { site.open() } label: {
+                    Label("Home",systemImage:"house.fill").frame(minHeight:44)
+                }.accessibilityHint("Return to the music home page")
+                Spacer()
+                if site.searching {
                     Menu {
                         Picker("Filter loaded results", selection:$site.filter) {
                             Text("All results").tag("all")
@@ -202,10 +214,12 @@ struct HybridShell:View {
                             .frame(height:44)
                     }.accessibilityLabel("Filter search results")
                     .onChange(of:site.filter) { _,_ in site.applyFilter() }
-                    Spacer()
-                    SiteOptions(browser:browser,site:site).equatable()
-                }.padding(.horizontal,16)
-            }
+                }
+                SiteOptions(browser:browser,site:site).equatable()
+                Button { browser.showGoogle = true } label: {
+                    Image(systemName:"person.crop.circle").font(.title2).frame(width:44,height:44)
+                }.accessibilityLabel("Google sign-in and playlist sync")
+            }.font(.subheadline.weight(.semibold)).padding(.horizontal,16)
             ZStack {
                 Page(web:site.page)
                 if site.loading { ProgressView().padding().background(.ultraThinMaterial,in:Circle()) }
@@ -218,13 +232,25 @@ struct HybridShell:View {
                     }.background(.black)
                 }
             }
-            Button { browser.showDownloads=true } label: {
-                Label(browser.offlineQueue ? (browser.selected?.title ?? "Downloads") : "Downloads",systemImage:"arrow.down.circle")
-                    .font(.subheadline.weight(.medium)).lineLimit(1).frame(maxWidth:.infinity,minHeight:38).contentShape(Rectangle())
-            }.background(.thinMaterial)
+            HStack(spacing:0) {
+                if let song = browser.selected {
+                    Button { browser.expanded = true } label: {
+                        Label(song.title,systemImage:"chevron.up").lineLimit(1)
+                            .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                    }
+                    MiniControls(browser:browser,song:song)
+                }
+                Button { browser.showDownloads=true } label: {
+                    if browser.selected == nil { Label("Downloads",systemImage:"arrow.down.circle").frame(maxWidth:.infinity) }
+                    else { Image(systemName:"arrow.down.circle").frame(width:44,height:44) }
+                }.accessibilityLabel("Downloads")
+            }.font(.subheadline.weight(.medium)).padding(.horizontal,8).frame(height:50).background(.thinMaterial)
         }.foregroundStyle(.white).background(.black)
         .onAppear { browser.prepareDiscovery(); site.connect(browser) }
-        .onChange(of:browser.track) { _,_ in site.sync() }
+        .onChange(of:browser.track) { old, next in
+            if old.title != next.title || old.duration != next.duration ||
+                old.position.rounded(.down) != next.position.rounded(.down) { site.sync() }
+        }
         .onChange(of:browser.showPause) { _,_ in site.sync() }
         .onChange(of:browser.ready) { _,ready in if ready { site.connect(browser) } }
         .onChange(of:browser.status,initial:true) { _,status in
@@ -334,5 +360,36 @@ private struct AccountPage:UIViewRepresentable {
         func webView(_ page:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
             if (error as NSError).code != NSURLErrorCancelled { owner.failure = error.localizedDescription }
         }
+    }
+}
+
+struct MiniControls:View {
+    @ObservedObject var browser:Browser
+    let song:Browser.Song
+    @AppStorage("likedTracks") private var likes = Data()
+    var body:some View {
+        let keys = (try? JSONDecoder().decode(Set<String>.self,from:likes)) ?? []
+        let key = song.url.absoluteString
+        HStack(spacing:0) {
+            Button {
+                var updated = keys
+                if !updated.insert(key).inserted { updated.remove(key) }
+                likes = (try? JSONEncoder().encode(updated)) ?? likes
+                browser.rankSongs()
+            } label: {
+                Image(systemName:keys.contains(key) ? "heart.fill":"heart").frame(width:44,height:44)
+            }.accessibilityLabel(keys.contains(key) ? "Remove favorite":"Add to favorites")
+            Button {
+                if browser.index > 0 { browser.step(-1) } else { browser.control("seek",0) }
+            } label: {
+                Image(systemName:"backward.end.fill").frame(width:44,height:44)
+            }.accessibilityLabel(browser.index > 0 ? "Previous track":"Restart track")
+            Button { browser.control("toggle") } label: {
+                Image(systemName:browser.showPause ? "pause.fill":"play.fill").frame(width:44,height:44)
+            }.accessibilityLabel(browser.showPause ? "Pause":"Play")
+            Button { browser.step(1) } label: {
+                Image(systemName:"forward.end.fill").frame(width:44,height:44)
+            }.disabled(!browser.canAdvance).accessibilityLabel("Next track")
+        }.font(.system(size:17)).buttonStyle(.plain)
     }
 }

@@ -30,9 +30,6 @@ struct MusicShell: View {
     @AppStorage("useMusicSite") private var hybrid = true
     @State private var tab = MusicTab.home
     @State private var query = ""
-    @State private var editing = false
-    @State private var initialsInput = ""
-    @AppStorage("profileInitials") private var initials = "JH"
     @State private var chart: HitList?
     @State private var history = false
     @State private var confirmClear = false
@@ -117,14 +114,6 @@ struct MusicShell: View {
         .onChange(of:browser.ready) { _,ready in
             if ready, let pendingSearch { browser.search(pendingSearch); self.pendingSearch = nil }
         }
-        .alert("Profile initials",isPresented:$editing) {
-            TextField("Initials",text:$initialsInput)
-            Button("Save") {
-                let value = initialsInput.trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
-                if !value.isEmpty { initials = String(value.prefix(2)) }
-            }
-            Button("Cancel",role:.cancel) {}
-        }
         .sheet(item:$chart) { list in
             HitsView(browser:browser,list:list) { songs,index in
                 chart = nil
@@ -175,12 +164,10 @@ struct MusicShell: View {
         HStack {
             Text(tab.rawValue).font(.system(size:34,weight:.bold))
             Spacer()
-            Button { initialsInput=initials; editing=true } label: {
-                Text(initials).font(.system(size:17,weight:.bold))
-                    .frame(width:38,height:38)
-                    .background(LinearGradient(colors:[Color(red:0.36,green:0.34,blue:0.44),Color(red:0.17,green:0.13,blue:0.28)],startPoint:.top,endPoint:.bottom),in:Circle())
-                    .padding(3).background(Color(white:0.13),in:Circle()).overlay(Circle().stroke(.white.opacity(0.12)))
-            }.accessibilityLabel("Edit profile initials")
+            Button { browser.showGoogle = true } label: {
+                Label("Sync",systemImage:"arrow.triangle.2.circlepath")
+                    .font(.subheadline.weight(.semibold)).frame(minHeight:44)
+            }.accessibilityLabel("Google sign-in and playlist sync")
         }.padding(.horizontal,20)
     }
 
@@ -356,12 +343,13 @@ struct MusicShell: View {
                     Spacer(minLength:0)
                 }.contentShape(Rectangle())
             }
-            Button {
-                if browser.selected != nil { browser.control("toggle") }
-                else if browser.ready { browser.startRadio() }
-            } label: { Image(systemName:browser.showPause ? "pause.fill":"play.fill").frame(width:34,height:44) }
-            Button { browser.step(1) } label: { Image(systemName:"forward.fill").frame(width:36,height:44) }
-                .disabled(!browser.canAdvance).accessibilityLabel("Next track")
+            if let song = browser.selected {
+                MiniControls(browser:browser,song:song)
+            } else {
+                Button { if browser.ready { browser.startRadio() } } label: {
+                    Image(systemName:"play.fill").frame(width:44,height:44)
+                }.accessibilityLabel("Start radio")
+            }
         }.font(.system(size:18)).padding(.horizontal,17).frame(height:48).floatingCapsule()
     }
 

@@ -40,8 +40,10 @@ vm.runInNewContext(fs.readFileSync("App/Filter.js","utf8"), {
   emit("visibilitychange");
   video.pause(); emit("pause");
   assert.equal(resumes,1);
+  emit("visibilitychange");
   handlers.pause(); emit("pause");
   assert(video.paused);
+  assert.equal(resumes,1,"explicit lock-screen pause must win");
   handlers.play();
   messages.length=0;
   emit("ended");

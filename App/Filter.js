@@ -26,6 +26,7 @@
 
   // Only retry a transition pause once, never a later lock-screen pause.
   let interrupted = null;
+  window.uCancelLockRetry = () => { interrupted = null; };
   document.addEventListener("visibilitychange", () => {
     const v = [...document.querySelectorAll("video")].find(item => !item.paused && !item.ended);
     interrupted = document.hidden && v ? { video: v, time: Date.now() } : null;
@@ -108,11 +109,18 @@ if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.host
   function snapshot() {
     const v = current();
     if (v && !v.paused && !window.uAd()) audible(v);
+    const ad = window.uAd();
+    if (window.uOwner === "web" && !ad && Number.isFinite(v?.duration) && v.duration > 0) {
+      try {
+        navigator.mediaSession?.setPositionState?.({duration:v.duration,
+          position:Math.max(0,Math.min(v.currentTime,v.duration)),playbackRate:v.playbackRate || 1});
+      } catch {}
+    }
     const meta = navigator.mediaSession?.metadata;
     const art = meta?.artwork?.at(-1)?.src || document.querySelector('meta[property="og:image"]')?.content;
     send({title: meta?.title || document.title.replace(/ - YouTube$/, ""),
       artist: meta?.artist || "", artwork: art || "", playing: window.uOwner === "web" && !!v && !v.paused && !v.muted && v.volume !== 0,
-      position: window.uOwner === "web" ? v?.currentTime || 0 : 0, duration: Number.isFinite(v?.duration) ? v.duration : 0,
+      position: !ad && window.uOwner === "web" ? v?.currentTime || 0 : 0, duration: !ad && Number.isFinite(v?.duration) ? v.duration : 0,
       available: !!v});
   }
   function configureAudio() {
@@ -123,8 +131,12 @@ if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.host
         navigator.mediaSession?.setActionHandler(action, info => {
           const v = current();
           if (!v) return;
-          if (action === "play") window.uStart().catch(e => send({error:e.message}));
-          else if (action === "pause") v.pause();
+          if (window.uOwner !== "web") return;
+          if (action === "play") {
+            send({remotePlay:true});
+            window.uStart().catch(e => send({error:e.message}));
+          }
+          else if (action === "pause") { window.uCancelLockRetry(); send({remotePlay:false}); v.pause(); }
           else if (action === "seekto") v.currentTime = info.seekTime;
           else send({step:action === "nexttrack" ? 1 : -1});
         });
@@ -139,14 +151,17 @@ if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.host
   };
   window.uControl = async (action, value) => {
     const v = current();
-    if (!v) return send({error:"Choose a song first."});
+    if (!v) return false;
     try {
-      if (action === "toggle") {
+      if (action === "play") await window.uStart();
+      else if (action === "pause") { window.uCancelLockRetry(); v.pause(); }
+      else if (action === "toggle") {
         if (v.paused || v.muted || v.volume === 0) await window.uStart(); else v.pause();
       } else if (action === "seek") v.currentTime = value;
 
       snapshot();
-    } catch (e) { send({error:e.message}); }
+    } catch (e) { send({log:"control " + e.name}); return false; }
+    return true;
   };
   for (const event of ["playing","pause","loadedmetadata","ended"]) {
     document.addEventListener(event, () => {
@@ -180,7 +195,7 @@ if (typeof navigator !== "undefined" && /(^|\.)youtube\.com$/.test(location.host
     window.uOwner = owner;
     const v = document.querySelector("video.html5-main-video") || document.querySelector("video");
     if (!v) return;
-    if (Number.isFinite(position) && Number.isFinite(v.duration) && v.currentTime !== position) {
+    if (!window.uAd() && Number.isFinite(position) && Number.isFinite(v.duration) && v.currentTime !== position) {
       v.currentTime = Math.max(0, Math.min(v.duration, position));
     }
     if (owner === "native") v.muted = true;
