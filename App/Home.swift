@@ -27,7 +27,7 @@ private extension View {
 struct MusicShell: View {
     @ObservedObject var browser: Browser
     @ObservedObject var library: LocalLibrary
-    @AppStorage("useMusicSite") private var hybrid = true
+    @AppStorage("useMusicSite") private var hybrid = false
     @State private var tab = MusicTab.home
     @State private var query = ""
     @State private var chart: HitList?
@@ -78,6 +78,19 @@ struct MusicShell: View {
                             switch tab {
                             case .home:
                                 DiscoveryBar(browser:browser)
+                                if !browser.dailyMix.isEmpty {
+                                    Button { start(browser.dailyMix) } label: {
+                                        HStack(spacing:14) {
+                                            Image(systemName:"waveform.path.ecg").font(.title)
+                                            VStack(alignment:.leading) {
+                                                Text("Daily Mix").font(.headline)
+                                                Text(browser.dailyMix.prefix(3).map(\.artist).joined(separator:" · ")).font(.caption).lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Image(systemName:"play.circle.fill").font(.title)
+                                        }.padding().background(.indigo.opacity(0.35),in:RoundedRectangle(cornerRadius:18))
+                                    }.padding(.horizontal,20).padding(.bottom,20)
+                                }
                                 section("Top Picks for You")
                                 features(geo.size.width)
                                 recentStrip(geo.size.width)
@@ -164,6 +177,9 @@ struct MusicShell: View {
         HStack {
             Text(tab.rawValue).font(.system(size:34,weight:.bold))
             Spacer()
+            Button { browser.showStudio = true } label: {
+                Image(systemName:"slider.horizontal.3").frame(width:44,height:44)
+            }.accessibilityLabel("Settings")
             Button { browser.showGoogle = true } label: {
                 Label("Sync",systemImage:"arrow.triangle.2.circlepath")
                     .font(.subheadline.weight(.semibold)).frame(minHeight:44)

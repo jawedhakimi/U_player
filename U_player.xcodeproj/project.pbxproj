@@ -12,6 +12,7 @@
 		164CCABB7204D7A6BBD72396 /* YouTubeSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE705CCCCF4E83FDC7C8 /* YouTubeSync.swift */; };
 		164CCABA7204D7A6BBD72396 /* Home.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE6F5CCCCF4E83FDC7C8 /* Home.swift */; };
 		164CCAC17204D7A6BBD72396 /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE715CCCCF4E83FDC7C8 /* Discovery.swift */; };
+		164CCA887204D7A6BBD72396 /* Studio.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE885CCCCF4E83FDC7C8 /* Studio.swift */; };
 		164CCAC37204D7A6BBD72396 /* Hybrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CE735CCCCF4E83FDC7C8 /* Hybrid.swift */; };
 		164CCAFA7204D7A6BBD72396 /* Downloads.swift in Sources */ = {isa = PBXBuildFile; fileRef = E474CEFA5CCCCF4E83FDC7C8 /* Downloads.swift */; };
 		A81232780695B691443E9073 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B812AE7031790FFEF5576AA5 /* PrivacyInfo.xcprivacy */; };
@@ -36,6 +37,7 @@
 		E474CE705CCCCF4E83FDC7C8 /* YouTubeSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeSync.swift; sourceTree = "<group>"; };
 		E474CE6F5CCCCF4E83FDC7C8 /* Home.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Home.swift; sourceTree = "<group>"; };
 		E474CE715CCCCF4E83FDC7C8 /* Discovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Discovery.swift; sourceTree = "<group>"; };
+		E474CE885CCCCF4E83FDC7C8 /* Studio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Studio.swift; sourceTree = "<group>"; };
 		E474CE735CCCCF4E83FDC7C8 /* Hybrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hybrid.swift; sourceTree = "<group>"; };
 		E474CEFA5CCCCF4E83FDC7C8 /* Downloads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Downloads.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -72,6 +74,7 @@
 				E474CE705CCCCF4E83FDC7C8 /* YouTubeSync.swift */,
 				E474CE6F5CCCCF4E83FDC7C8 /* Home.swift */,
 				E474CE715CCCCF4E83FDC7C8 /* Discovery.swift */,
+				E474CE885CCCCF4E83FDC7C8 /* Studio.swift */,
 				E474CE735CCCCF4E83FDC7C8 /* Hybrid.swift */,
 				E474CEFA5CCCCF4E83FDC7C8 /* Downloads.swift */,
 			);
@@ -153,6 +156,7 @@
 				164CCABB7204D7A6BBD72396 /* YouTubeSync.swift in Sources */,
 				164CCABA7204D7A6BBD72396 /* Home.swift in Sources */,
 				164CCAC17204D7A6BBD72396 /* Discovery.swift in Sources */,
+				164CCA887204D7A6BBD72396 /* Studio.swift in Sources */,
 				164CCAC37204D7A6BBD72396 /* Hybrid.swift in Sources */,
 				164CCAFA7204D7A6BBD72396 /* Downloads.swift in Sources */,
 			);

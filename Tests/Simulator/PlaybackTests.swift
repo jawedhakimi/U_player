@@ -13,6 +13,8 @@ final class PlaybackTests:XCTestCase {
 
     @MainActor func testNativeQueue() async throws {
         UserDefaults.standard.removeObject(forKey:"useMusicSite")
+        UserDefaults.standard.set(3.0,forKey:"eqLow")
+        defer { UserDefaults.standard.removeObject(forKey:"eqLow") }
         let b = Browser()
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString+".wav")
         defer { try? FileManager.default.removeItem(at:url) }
@@ -40,6 +42,8 @@ final class PlaybackTests:XCTestCase {
         try await waitUntil { b.native?.timeControlStatus == .playing && b.track.duration > 0 }
         print("Fixture start ms",Int(Date().timeIntervalSince(start)*1000))
         XCTAssertEqual(b.track.duration,10,accuracy:0.1)
+        try await waitUntil { !b.journal.samples.isEmpty }
+        XCTAssertNotNil(b.native?.currentItem?.audioMix)
         func interrupt(_ type: AVAudioSession.InterruptionType, resume: Bool = false) {
             b.handleInterruption(Notification(name: AVAudioSession.interruptionNotification, userInfo:[
                 AVAudioSessionInterruptionTypeKey:type.rawValue,
@@ -68,13 +72,35 @@ final class PlaybackTests:XCTestCase {
         try await waitUntil { abs((b.native?.currentTime().seconds ?? 0)-4) < 0.1 }
         b.control("toggle")
         try await waitUntil { b.track.position > 4.1 }
+        b.checkpoint()
+        let resumed = Browser()
+        resumed.restoreSession()
+        XCTAssertEqual(resumed.queue,songs)
+        XCTAssertEqual(resumed.selected,songs[0])
+        XCTAssertGreaterThan(resumed.track.position,4)
+        XCTAssertFalse(resumed.showPause)
+        XCTAssertNil(resumed.native)
+        b.sleep(after:0)
+        b.step(1,ended:true)
+        XCTAssertFalse(b.showPause)
+        XCTAssertFalse(b.stopAtEnd)
+        XCTAssertEqual(b.selected,songs[0])
+        b.control("toggle")
         b.step(1)
         b.step(1)
         b.step(-1)
         try await waitUntil { b.native?.timeControlStatus == .playing }
         XCTAssertEqual(b.selected,songs[1])
         XCTAssertEqual(b.track.duration,10,accuracy:0.1)
-        b.control("seek",9.7)
+        UserDefaults.standard.set(2.0,forKey:"transitionSeconds")
+        defer { UserDefaults.standard.removeObject(forKey:"transitionSeconds") }
+        b.control("seek",7)
+        try await waitUntil { b.selected == songs[2] && b.native?.timeControlStatus == .playing }
+        XCTAssertGreaterThan(b.native?.currentTime().seconds ?? 0,0.2)
+        UserDefaults.standard.set(-1.0,forKey:"transitionSeconds")
+        b.step(-1)
+        try await waitUntil { b.selected == songs[1] && b.native?.timeControlStatus == .playing }
+        b.control("seek",7)
         try await waitUntil { b.selected == songs[2] && b.native?.timeControlStatus == .playing }
         b.control("seek",9.7)
         try await waitUntil { b.native?.timeControlStatus == .paused && !b.showPause }

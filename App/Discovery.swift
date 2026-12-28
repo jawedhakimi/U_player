@@ -186,6 +186,7 @@ extension Browser {
         }
         state.weekly = state.taste.weekly.filter { state.taste.unseen($0) && !excluded.contains(DiscoveryTaste.identity($0)) }
         discovery = state
+        dailyMix = makeDailyMix()
         if state.radio { suggestions = Array(state.mix.prefix(8)); updateNowPlaying() }
     }
 
@@ -237,8 +238,9 @@ extension Browser {
         let broad = ["indie pop","world music","acoustic soul","dance pop","alternative R&B"]
         let year = Calendar.current.component(.year,from:Date())
         let directions = ["similar artists","collaborations","acoustic sessions","new singles","radio mix"]
+        let preference = ["genreSeed","languageSeed"].compactMap { UserDefaults.standard.string(forKey:$0) }.joined(separator:" ").prefix(90)
         let searches = ["\(artist) \(directions[n % directions.count]) official music", "\(alternate) new songs \(year)",
-                        "\(artist) music official audio", "\(broad[n % broad.count]) emerging artists official audio"]
+                        "\(artist) music official audio", "\(broad[n % broad.count]) emerging artists official audio"].map { $0 + " " + preference }
         discovery.fetching = true
         discovery.note = ""
         discovery.taste.rotation += 1
@@ -310,7 +312,11 @@ extension Browser {
         else { discovery.taste.dismissed.insert(DiscoveryTaste.identity(song)) }
         discovery.persist()
         rankSongs()
-        if selected == song && canAdvance { step(1) }
+        dailyMix = makeDailyMix()
+        if selected == song {
+            if canAdvance { step(1) }
+            if selected == song { control("toggle",requestedPlay:false) }
+        }
     }
 }
 

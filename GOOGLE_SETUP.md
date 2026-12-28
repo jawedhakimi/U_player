@@ -2,6 +2,16 @@
 
 Use the Google account that owns your YouTube playlists. Read-only sync is the default. Two-way sync lets you approve individual song additions and removals.
 
+## Version 2.0
+
+A distributor can set the public iOS OAuth client ID using GIDClientID in the built Info.plist and project.yml. The client must match the installed bundle ID. No shared ID ships in this build. A distribution project needs a suitable audience, the correct permissions, and any required verification. Never embed a client secret.
+
+Choose an optional account label before connecting. **Add account** creates a separate Keychain entry. Tap a saved account to switch and refresh. Only the active account syncs. Signing out removes its credentials. All imported data stays in the shared local library.
+
+**Manage playlist sync** lets you pause an imported playlist. With two-way permission, create a private playlist from a local list, refresh and approve its song additions. Rename or reorder locally, then confirm publishing the changes. Reordering requires matching membership, no duplicates, and a fresh remote order. A remote playlist must allow manual ordering. Review the current online state after any failed operation. Only reads retry automatically.
+
+**Import liked music on refresh** imports YouTube likes in the Music category. This list can differ from YouTube Music’s Liked Music. Tapping the local heart never rates a video online.
+
 ## One-time setup
 
 1. Open [Personal mode onboarding](https://console.cloud.google.com/auth/overview/personal). Create or choose a personal project. Google limits this project to its creator. See [Google Auth Platform setup](https://support.google.com/cloud/answer/15544987).
@@ -23,7 +33,7 @@ Already started an External project? Use [Audience](https://console.cloud.google
 
 ## Send edits to YouTube
 
-If already signed in read-only, sign out, turn on **Two-way playlist sync**, and reconnect. This requests broader YouTube management permission. Test with a private playlist first. After adding or removing a song in an imported playlist, tap **Sync now**. Under **Review local edits**, tap an edit and confirm or cancel it. A removal deletes every matching entry shown in the confirmation. Prior local edits can also appear. Daily refresh only reads. No audio files are uploaded. Whole playlists, renames, reordering and likes are not published.
+If already signed in read-only, sign out, turn on **Two-way playlist sync**, and reconnect. This requests broader YouTube management permission. Test with a private playlist first. After adding or removing a song in an imported playlist, tap **Sync now**. Under **Review local edits**, tap an edit and confirm or cancel it. A removal deletes every matching entry shown in the confirmation. Prior local edits can also appear. Daily refresh only reads. No audio files are uploaded. Whole-playlist deletions and local likes are never published. Renaming and reordering require separate confirmation.
 
 If a write is interrupted, refresh before retrying. YouTube may have applied some edits. For duplicate entries, U Player stores one song locally but checks the individual YouTube playlist item IDs before removing them.
 

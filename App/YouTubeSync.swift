@@ -33,7 +33,46 @@ private extension Data {
 // YouTube Data API. OAuth credentials never enter either web player.
 @MainActor
 final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
-    @Published var clientID = UserDefaults.standard.string(forKey:"googleIOSClient") ?? ""
+    static let bundledClient = Bundle.main.object(forInfoDictionaryKey:"GIDClientID") as? String ?? ""
+    @Published var clientID = UserDefaults.standard.string(forKey:"googleIOSClient") ?? YouTubeSync.bundledClient
+    struct Account: Codable, Identifiable {
+        let id, name, client: String
+        let editing: Bool
+    }
+    @Published private(set) var profiles = (try? JSONDecoder().decode([Account].self,from:UserDefaults.standard.data(forKey:"youtubeProfiles") ?? Data())) ?? []
+    @Published private(set) var activeID = UserDefaults.standard.string(forKey:"youtubeActive") ?? ""
+    @Published var accountName = ""
+    @Published private(set) var channels = Set<String>()
+    @Published private(set) var ignored = Set(UserDefaults.standard.stringArray(forKey:"pausedPlaylists") ?? [])
+    @Published var includeLikes = UserDefaults.standard.bool(forKey:"includeYouTubeLikes") {
+        didSet { UserDefaults.standard.set(includeLikes,forKey:"includeYouTubeLikes") }
+    }
+    private func persistProfiles() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(profiles),forKey:"youtubeProfiles")
+        UserDefaults.standard.set(activeID,forKey:"youtubeActive")
+        UserDefaults.standard.set(clientID,forKey:"googleIOSClient")
+        UserDefaults.standard.set(twoWay,forKey:"youtubeTwoWay")
+    }
+    func selectAccount(_ profile:Account?) {
+        guard !busy else { return }
+        activeID = profile?.id ?? UUID().uuidString
+        clientID = profile?.client ?? (Self.bundledClient.isEmpty ? clientID : Self.bundledClient)
+        twoWay = profile?.editing ?? false
+        token = ""
+        expires = .distantPast
+        changes = []
+        channels = []
+        accountName = ""
+        message = ""
+        connected = profile != nil && refreshCredential() != nil
+        UserDefaults.standard.removeObject(forKey:"youtubeLastRefresh")
+        persistProfiles()
+    }
+    func setSync(_ id:String, enabled:Bool) {
+        if enabled { ignored.remove(id) } else { ignored.insert(id) }
+        changes.removeAll { $0.playlist == id }
+        UserDefaults.standard.set(Array(ignored),forKey:"pausedPlaylists")
+    }
     @Published private(set) var connected = false
     @Published private(set) var busy = false
     @Published private(set) var message = ""
@@ -51,7 +90,7 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
     private var key: [String:Any] {
         [kSecClass as String:kSecClassGenericPassword,
          kSecAttrService as String:"UPlayer.Google.YouTube",
-         kSecAttrAccount as String:clientID]
+         kSecAttrAccount as String:activeID.isEmpty ? clientID : clientID + ":" + activeID]
     }
     private func refreshCredential() -> String? {
         var query = key
@@ -75,6 +114,10 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
     override init() {
         super.init()
         connected = !clientID.isEmpty && refreshCredential() != nil
+        if connected && !profiles.contains(where:{$0.id == activeID}) {
+            profiles.append(Account(id:activeID,name:"YouTube",client:clientID,editing:twoWay))
+            persistProfiles()
+        }
     }
 
     func presentationAnchor(for session:ASWebAuthenticationSession) -> ASPresentationAnchor {
@@ -121,8 +164,10 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
                 do {
                     try await self.exchange(["grant_type":"authorization_code","code":code,
                                              "redirect_uri":redirect,"code_verifier":verifier])
-                    UserDefaults.standard.set(self.clientID,forKey:"googleIOSClient")
-                    UserDefaults.standard.set(self.twoWay,forKey:"youtubeTwoWay")
+                    let label = self.accountName.trimmingCharacters(in:.whitespacesAndNewlines)
+                    self.profiles.removeAll { $0.id == self.activeID }
+                    self.profiles.append(Account(id:self.activeID,name:label.isEmpty ? "Account " + String(self.profiles.count+1) : label,client:self.clientID,editing:self.twoWay))
+                    self.persistProfiles()
                     self.connected = true
                     self.busy = false
                     await self.sync(library)
@@ -180,7 +225,12 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
         connected = false
         changes = []
         twoWay = false
-        UserDefaults.standard.removeObject(forKey:"youtubeTwoWay")
+        profiles.removeAll { $0.id == activeID }
+        channels = []
+        activeID = UUID().uuidString
+        accountName = ""
+        persistProfiles()
+        UserDefaults.standard.removeObject(forKey:"youtubeLastRefresh")
         message = "Signed out on this iPhone. Local playlists are unchanged."
     }
 
@@ -190,6 +240,10 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
                 struct Resource: Decodable { let videoId:String? }
                 let title:String
                 let channelId:String?
+                let categoryId:String?
+                let channelTitle:String?
+                let description:String?
+                let defaultLanguage:String?
                 let videoOwnerChannelTitle:String?
                 let resourceId:Resource?
             }
@@ -198,6 +252,21 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
         }
         let items:[Item]
         let nextPageToken:String?
+    }
+
+    // Retrying reads is safe. Writes always require a fresh review after failure.
+    private func readPage(_ request:URLRequest) async throws -> (Data,URLResponse) {
+        for attempt in 0...2 {
+            do {
+                let result = try await network.data(for:request)
+                let code = (result.1 as? HTTPURLResponse)?.statusCode ?? 0
+                if attempt == 2 || ![500,502,503,504].contains(code) { return result }
+            } catch let error as URLError {
+                if attempt == 2 || ![.networkConnectionLost,.timedOut,.cannotConnectToHost].contains(error.code) { throw error }
+            }
+            try await Task.sleep(for:.seconds(1 << attempt))
+        }
+        throw SyncError("Google is unavailable. Try again later.")
     }
 
     private func fetch(_ resource:String, query:[String:String], allowRefresh:Bool = true) async throws -> [Page.Item] {
@@ -217,7 +286,7 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
             url.queryItems = options.map { URLQueryItem(name:$0.key,value:$0.value) }
             var req = URLRequest(url:url.url!)
             req.setValue("Bearer " + token,forHTTPHeaderField:"Authorization")
-            let (data,response) = try await network.data(for:req)
+            let (data,response) = try await readPage(req)
             let status = (response as? HTTPURLResponse)?.statusCode
             if status == 401 && allowRefresh {
                 expires = .distantPast
@@ -270,7 +339,7 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
         defer { busy = false }
         do {
             let rows = try await fetch("playlistItems",query:["playlistId":edit.playlist])
-            guard let list = library.lists.first(where: { $0.id == edit.listID }),
+            guard !ignored.contains(edit.playlist), let list = library.lists.first(where: { $0.id == edit.listID }),
                   PlaylistEdit.pending(list,rows:entries(rows)).contains(edit) else {
                 throw SyncError("The playlist changed.")
             }
@@ -298,17 +367,18 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
         if automatic, let last = UserDefaults.standard.object(forKey:"youtubeLastRefresh") as? Date,
            Date().timeIntervalSince(last) < 86400 { return }
         busy = true
+        changes = []
         progress = "Loading YouTube playlists…"
         message = ""
         defer { busy = false }
         do {
             let playlists = try await fetch("playlists",query:["mine":"true"])
-            changes = []
+            channels = Set(playlists.compactMap { $0.snippet.channelId })
             var edits = [PlaylistEdit]()
             var imported = [(YouTubeSource,[Browser.Song])]()
             var skipped = 0
             for (i,item) in playlists.enumerated() {
-                guard let channel = item.snippet.channelId else { continue }
+                guard !ignored.contains(item.id), let channel = item.snippet.channelId else { continue }
                 progress = "Reading playlist \(i+1) of \(playlists.count)…"
                 let source = YouTubeSource(id:item.id,channel:channel,title:item.snippet.title)
                 let rows = try await fetch("playlistItems",query:["playlistId":item.id])
@@ -325,6 +395,16 @@ final class YouTubeSync: NSObject, ObservableObject, ASWebAuthenticationPresenta
                     edits += PlaylistEdit.pending(list,rows:entries(rows))
                 }
                 imported.append((source,songs))
+            }
+            if includeLikes {
+                progress = "Reading liked music…"
+                let videos = try await fetch("videos",query:["myRating":"like"])
+                let music = videos.filter { $0.snippet.categoryId == "10" && $0.id.count == 11 }.map {
+                    Browser.Song(id:$0.id,title:$0.snippet.title,artist:$0.snippet.channelTitle ?? "YouTube")
+                }
+                let identity = "likes-" + (activeID.isEmpty ? "primary" : activeID)
+                let label = profiles.first(where: { $0.id == activeID })?.name ?? "YouTube"
+                imported.append((YouTubeSource(id:identity,channel:identity,title:label + " · Liked music"),music))
             }
             try Task.checkCancellation()
             var lists = library.lists
@@ -401,13 +481,28 @@ struct GoogleSettings: View {
                     Text("Import the playlists your YouTube channel owns, including YouTube Music playlists. Refresh brings changes to this iPhone. Only edits you confirm in two-way mode are sent to YouTube.")
                         .font(.subheadline)
                 }
+                if !sync.profiles.isEmpty {
+                    Section("Accounts on this iPhone") {
+                        ForEach(sync.profiles) { profile in
+                            Button {
+                                sync.selectAccount(profile)
+                                Task { await sync.sync(library) }
+                            } label: { Label(profile.name,systemImage:sync.activeID == profile.id ? "checkmark.circle.fill" : "person.circle") }
+                            .disabled(sync.busy || (sync.connected && sync.activeID == profile.id))
+                        }
+                        if sync.connected { Button("Add account") { sync.selectAccount(nil) }.disabled(sync.busy) }
+                        Text("Accounts share the local library. Switch accounts to refresh or edit their own playlists.").font(.footnote)
+                    }
+                }
                 if !sync.connected {
                     Section {
+                        TextField("Account label (optional)",text:$sync.accountName).disabled(sync.busy)
                         Text("Use the Google account you use for YouTube Music. Complete any two-step verification in Google’s sign-in window.")
                         Toggle("Two-way playlist sync",isOn:$sync.twoWay).disabled(sync.busy)
                         if sync.twoWay {
                             Text("Google requests broad YouTube management access. U Player uses it to add and remove songs from linked playlists after your review.")
                         }
+                        if YouTubeSync.bundledClient.isEmpty || sync.clientID != YouTubeSync.bundledClient {
                         Text("Paste the iOS OAuth client ID from Google Cloud. Keep passwords and verification codes in Google’s sign-in window.")
                             .font(.footnote)
                         TextField("iOS OAuth client ID",text:$sync.clientID,axis:.vertical)
@@ -419,17 +514,23 @@ struct GoogleSettings: View {
                                 Text("Copy the full Client ID ending in .apps.googleusercontent.com. Check that you copied the client ID instead of the bundle ID.").foregroundStyle(.orange)
                             }
                         }
+                        }
                         Button("Sign in with Google") { sync.login(library) }
                             .disabled(sync.busy || !sync.validClientID)
                     } header: { Text("Connect your channel") }
                     footer: {
-                        Text("This build needs a Google iOS client ID before sign-in. Enter the public client ID for \(Bundle.main.bundleIdentifier ?? "U_player"). Never paste a password or client secret. The login is stored in this iPhone’s Keychain.")
+                        Text("Never paste a password or client secret. The login is stored in this iPhone’s Keychain.")
                     }
                 } else {
                     Section {
                         Text(sync.twoWay ? "Two-way · Review edits before sending" : "Read-only · Sign out and reconnect to enable two-way sync")
                         Button("Sync now") { Task { await sync.sync(library) } }.disabled(sync.busy)
                         Toggle("Refresh daily when opened",isOn:$automatic)
+                        Toggle("Import liked music on refresh",isOn:$sync.includeLikes).disabled(sync.busy)
+                        Text("Imports liked YouTube videos categorized as Music. Your local favorites stay separate.").font(.footnote)
+                        NavigationLink("Manage playlist sync") {
+                            ManageLists(sync:sync,library:library)
+                        }
                         if let date = UserDefaults.standard.object(forKey:"youtubeLastRefresh") as? Date {
                             LabeledContent("Last sync") { Text(date.formatted(date:.abbreviated,time:.shortened)) }
                         }
@@ -451,7 +552,7 @@ struct GoogleSettings: View {
                             }.disabled(sync.busy)
                         }
                     } header: { Text("Review local edits") } footer: {
-                        Text("Earlier local edits can appear here. Playlist names, order, local files and whole-playlist deletions stay on this device. Changes may be visible to others on shared or public playlists.")
+                        Text("Earlier local edits can appear here. Use Manage playlist sync to publish names or order. Files and whole-playlist deletions stay local. Changes may be visible to others on shared or public playlists.")
                     }
                 }
                 Section {
@@ -473,5 +574,143 @@ struct GoogleSettings: View {
             .navigationTitle("YouTube sync")
             .toolbar { Button("Done") { dismiss() } }
         }.preferredColorScheme(.dark)
+    }
+}
+
+private struct PlaylistOperation:Identifiable {
+    enum Kind { case create, rename, order }
+    let kind:Kind
+    let list:LocalPlaylist
+    let id = UUID()
+    var explanation:String {
+        switch kind {
+        case .create: return "Create a private YouTube playlist named “\(list.name)”? Review individual song additions after the next refresh."
+        case .rename: return "Rename “\(list.source?.title ?? "")” to “\(list.name)” on YouTube?"
+        case .order: return "Apply the local order of \(list.songs.count) songs to “\(list.name)” on YouTube? This may take several requests."
+        }
+    }
+}
+
+private struct ManageLists:View {
+    @ObservedObject var sync:YouTubeSync
+    @ObservedObject var library:LocalLibrary
+    @State private var review:PlaylistOperation?
+    var body:some View {
+        List {
+            if sync.busy { ProgressView(sync.progress) }
+            if !sync.message.isEmpty { Text(sync.message).font(.footnote) }
+            Button("Refresh playlists") { Task { await sync.sync(library) } }.disabled(sync.busy)
+            ForEach(library.lists) { list in
+                if let source = list.source, sync.channels.contains(source.channel) {
+                    Section {
+                        Toggle("Sync this playlist",isOn:Binding(get:{ !sync.ignored.contains(source.id) },
+                            set:{ sync.setSync(source.id,enabled:$0) }))
+                        if sync.twoWay && !sync.ignored.contains(source.id) {
+                            if source.title != list.name {
+                                Button("Publish local name") { review = .init(kind:.rename,list:list) }
+                            }
+                            if source.customOrder {
+                                Button("Publish track order") { review = .init(kind:.order,list:list) }
+                            }
+                        }
+                    } header: { Text(list.name) }.disabled(sync.busy)
+                } else if list.source == nil && sync.twoWay {
+                    Section(list.name) {
+                        Button("Create private playlist on YouTube") { review = .init(kind:.create,list:list) }.disabled(sync.busy)
+                    }
+                }
+            }
+        }.navigationTitle("Playlist sync")
+        .alert(item:$review) { operation in
+            Alert(title:Text("Update YouTube?"),message:Text(operation.explanation),
+                  primaryButton:.default(Text("Confirm")) { Task { await sync.publish(operation,library:library) } },
+                  secondaryButton:.cancel())
+        }
+    }
+}
+
+private extension YouTubeSync {
+    func mutate(_ path:String,method:String,part:String,body:[String:Any]) async throws -> Data {
+        var request = URLRequest(url:URL(string:"https://www.googleapis.com/youtube/v3/" + path + "?part=" + part)!)
+        request.httpMethod = method
+        request.setValue("Bearer " + token,forHTTPHeaderField:"Authorization")
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject:body)
+        let (data,response) = try await network.data(for:request)
+        guard let status = (response as? HTTPURLResponse)?.statusCode,(200..<300).contains(status) else {
+            let body = try? JSONSerialization.jsonObject(with:data) as? [String:Any]
+            throw SyncError((body?["error"] as? [String:Any])?["message"] as? String ?? "YouTube declined the request.")
+        }
+        return data
+    }
+
+    func publish(_ operation:PlaylistOperation,library:LocalLibrary) async {
+        guard !busy, connected, twoWay, !library.loadFailed, library.failure.isEmpty else { return }
+        busy = true
+        progress = "Checking YouTube…"
+        defer { busy = false }
+        let list = operation.list
+        let conflict = SyncError("Playlist changed. Refresh and review the current version.")
+        func index() throws -> Int {
+            guard let i = library.lists.firstIndex(where: { $0.id == list.id }),
+                  library.lists[i].name == list.name, library.lists[i].songs == list.songs,
+                  library.lists[i].source?.id == list.source?.id else { throw conflict }
+            return i
+        }
+        do {
+            let owned = try await fetch("playlists",query:["mine":"true"])
+            _ = try index()
+            if operation.kind == .create {
+                guard list.source == nil else { throw conflict }
+                let data = try await mutate("playlists",method:"POST",part:"snippet,status",
+                    body:["snippet":["title":list.name],"status":["privacyStatus":"private"]])
+                let result = try JSONDecoder().decode(Page.Item.self,from:data)
+                guard let channel = result.snippet.channelId else { throw conflict }
+                let i = try index()
+                var link = YouTubeSource(id:result.id,channel:channel,title:result.snippet.title)
+                link.local = Set(list.songs.map(\.id))
+                library.lists[i].source = link
+                channels.insert(channel)
+                message = "Private playlist created. Refresh and review song additions."
+            } else {
+                guard let link = list.source, !ignored.contains(link.id),
+                      let remote = owned.first(where: { $0.id == link.id && $0.snippet.channelId == link.channel }),
+                      remote.snippet.title == link.title else { throw conflict }
+                if operation.kind == .rename {
+                    var snippet = ["title":list.name,"description":remote.snippet.description ?? ""]
+                    snippet["defaultLanguage"] = remote.snippet.defaultLanguage
+                    _ = try await mutate("playlists",method:"PUT",part:"snippet",body:["id":link.id,"snippet":snippet])
+                    let i = try index()
+                    library.lists[i].source?.title = list.name
+                    message = "Playlist renamed."
+                } else {
+                    let rows = try await fetch("playlistItems",query:["playlistId":link.id])
+                    let videos = rows.compactMap { $0.snippet.resourceId?.videoId }
+                    let desired = list.songs.map(\.id)
+                    guard videos.count == rows.count, Set(videos).count == rows.count,
+                          desired.count == rows.count, Set(videos) == Set(desired),
+                          link.remoteOrder == videos else {
+                        throw SyncError("Refresh before reordering. Both playlists need the same songs without duplicates or unavailable tracks.")
+                    }
+                    var current = videos
+                    for (position,video) in desired.enumerated() where current[position] != video {
+                        _ = try index()
+                        guard let from = current.firstIndex(of:video), let original = videos.firstIndex(of:video) else { throw conflict }
+                        progress = "Moving song \(position+1) of \(desired.count)…"
+                        let snippet:[String:Any] = ["playlistId":link.id,"position":position,
+                            "resourceId":["kind":"youtube#video","videoId":video]]
+                        _ = try await mutate("playlistItems",method:"PUT",part:"snippet",
+                            body:["id":rows[original].id,"snippet":snippet])
+                        current.insert(current.remove(at:from),at:position)
+                    }
+                    let i = try index()
+                    library.lists[i].source?.remoteOrder = desired
+                    library.lists[i].source?.customOrder = false
+                    message = "Published track order."
+                }
+                changes.removeAll { $0.playlist == link.id }
+            }
+            if !library.failure.isEmpty { message = library.failure }
+        } catch { message = error.localizedDescription + " Refresh before retrying. Some changes may already be online." }
     }
 }

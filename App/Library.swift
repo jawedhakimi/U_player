@@ -28,6 +28,7 @@ struct LocalPlaylist: Codable, Identifiable {
         if name == link.title { name = incoming.title }
         link.title = incoming.title
         link.synced = Date()
+        link.remoteOrder = tracks.map(\.id)
         var ids = Set<String>()
         let remote = tracks.filter { !link.hidden.contains($0.id) && ids.insert($0.id).inserted }
         let byID = Dictionary(uniqueKeysWithValues:remote.map { ($0.id,$0) })
@@ -63,6 +64,7 @@ struct YouTubeSource: Codable, Identifiable {
     var local = Set<String>()
     var hidden = Set<String>()
     var customOrder = false
+    var remoteOrder: [String]?
 }
 
 struct PlaylistEdit: Identifiable, Equatable {
@@ -384,10 +386,16 @@ struct CachedCover<Content: View>: View {
             else { content(.empty) }
         }.task(id:url) {
             guard let url, url.scheme == "https" else { return }
+            if let cached = CoverStorage.images.object(forKey:url as NSURL) {
+                image = cached
+                loaded = url
+                return
+            }
             let request = URLRequest(url:url,cachePolicy:.returnCacheDataElseLoad,timeoutInterval:12)
             guard let (data,reply) = try? await CoverStorage.session.data(for:request),
                   (reply as? HTTPURLResponse)?.statusCode == 200,
                   !Task.isCancelled, let cover = UIImage(data:data) else { return }
+            CoverStorage.images.setObject(cover,forKey:url as NSURL,cost:Int(cover.size.width * cover.size.height * 4))
             image = cover
             loaded = url
         }
@@ -395,6 +403,12 @@ struct CachedCover<Content: View>: View {
 }
 
 enum CoverStorage {
+    static let images: NSCache<NSURL,UIImage> = {
+        let cache = NSCache<NSURL,UIImage>()
+        cache.totalCostLimit = 20 * 1024 * 1024
+        cache.countLimit = 80
+        return cache
+    }()
     static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.urlCache = URLCache(memoryCapacity:8_000_000,diskCapacity:64_000_000,diskPath:"UPlayerCovers")

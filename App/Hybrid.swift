@@ -176,10 +176,11 @@ final class MusicSite: NSObject, ObservableObject, WKNavigationDelegate, WKScrip
 private struct SiteOptions:View, Equatable {
     let browser:Browser
     let site:MusicSite
-    @AppStorage("useMusicSite") private var hybrid = true
+    @AppStorage("useMusicSite") private var hybrid = false
     static func == (lhs:Self,rhs:Self) -> Bool { lhs.browser === rhs.browser && lhs.site === rhs.site }
     var body:some View {
         Menu {
+            Button("Settings",systemImage:"slider.horizontal.3") { browser.showStudio = true }
             Button("Reload",systemImage:"arrow.clockwise") { site.page.reload() }
             Button("Local playlists",systemImage:"music.note.list") { browser.playlists() }
             Button("YouTube Music library",systemImage:"books.vertical") { site.open("library") }
@@ -191,7 +192,7 @@ private struct SiteOptions:View, Equatable {
 struct HybridShell:View {
     @ObservedObject var browser:Browser
     @StateObject private var site = MusicSite()
-    @AppStorage("useMusicSite") private var hybrid = true
+    @AppStorage("useMusicSite") private var hybrid = false
     var body:some View {
         VStack(spacing:0) {
             HStack(spacing:16) {

@@ -14,7 +14,8 @@ p = Path('App/Player.swift')
 s = p.read_text().replace('struct PlayerApp: App {', r'''struct PlayerApp: App {
     init() {
         guard CommandLine.arguments.contains("-fixtures") else { return }
-        UserDefaults.standard.removeObject(forKey:"useMusicSite")
+        UserDefaults.standard.set(true,forKey:"useMusicSite")
+        UserDefaults.standard.removeObject(forKey:ListeningSession.key)
         UserDefaults.standard.removeObject(forKey:"likedTracks")
         let folder = URL.documentsDirectory.appendingPathComponent("Music")
         try! FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
